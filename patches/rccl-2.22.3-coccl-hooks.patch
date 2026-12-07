@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 82113af..0698c11 100644
+index 82113af..89e2e09 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -15,13 +15,14 @@ endif()
@@ -289,7 +289,7 @@ index 82113af..0698c11 100644
  endif()
  target_compile_options(rccl PRIVATE -Wno-return-type)
  target_compile_options(rccl PRIVATE -Werror=uninitialized -Werror=sometimes-uninitialized)
-@@ -848,6 +1023,170 @@ if(ENABLE_MSCCLPP)
+@@ -848,6 +1023,176 @@ if(ENABLE_MSCCLPP)
    target_link_libraries(rccl PRIVATE mscclpp_nccl)
  endif()
  
@@ -425,42 +425,48 @@ index 82113af..0698c11 100644
 +  file(GLOB COCCL_V8_SDP4BIT_SOURCES
 +    ${COCCL_V8_PLUGIN_ROOT}/sdp4bit/*.cu
 +    ${COCCL_V8_PLUGIN_ROOT}/sdp4bit/quantization/*.cu)
-+  set_source_files_properties(${COCCL_V8_SDP4BIT_SOURCES} PROPERTIES
-+    LANGUAGE CXX
-+    COMPILE_OPTIONS "-x;hip;--offload-arch=${COCCL_PLUGIN_ARCH};-mllvm;-disable-speculative-loop-unswitch=true")
++  set(COCCL_BUILTIN_PLUGIN_TARGETS coccl_plugin_raw coccl_plugin_p2p)
++  # The source release can ship without sdp4bit; it is then built from the
++  # separate coccl-codecs-dcu repository. Only create the target when present.
++  if(COCCL_V8_SDP4BIT_SOURCES)
++    set_source_files_properties(${COCCL_V8_SDP4BIT_SOURCES} PROPERTIES
++      LANGUAGE CXX
++      COMPILE_OPTIONS "-x;hip;--offload-arch=${COCCL_PLUGIN_ARCH};-mllvm;-disable-speculative-loop-unswitch=true")
 +
-+  add_library(coccl_plugin_sdp4bit SHARED ${COCCL_V8_SDP4BIT_SOURCES})
-+  set_target_properties(coccl_plugin_sdp4bit PROPERTIES
-+    OUTPUT_NAME sdp4bit
-+    LIBRARY_OUTPUT_DIRECTORY "${COCCL_PLUGINS_OUTPUT_DIR}"
-+    CXX_STANDARD 17
-+    CXX_STANDARD_REQUIRED ON)
-+  target_include_directories(coccl_plugin_sdp4bit PRIVATE
-+    ${COCCL_V8_PLUGIN_ROOT}/sdp4bit/includes
-+    ${COCCL_V8_PLUGIN_ROOT}/sdp4bit
-+    ${COCCL_V8_PLUGIN_INCLUDES})
-+  target_compile_definitions(coccl_plugin_sdp4bit PRIVATE
-+    BF16_AVAILABLE HIP_ENABLE_WARP_SYNC_BUILTINS __HIP_PLATFORM_AMD__=1)
-+  target_compile_options(coccl_plugin_sdp4bit PRIVATE
-+    -w
-+    -U__CUDA_NO_HALF_OPERATORS__
-+    -U__CUDA_NO_HALF_CONVERSIONS__
-+    -U__CUDA_NO_HALF2_OPERATORS__
-+    -U__CUDA_NO_BFLOAT16_OPERATORS__
-+    -U__CUDA_NO_BFLOAT16_CONVERSIONS__
-+    -U__CUDA_NO_BFLOAT162_OPERATORS__
-+    -U__CUDA_NO_BFLOAT162_CONVERSIONS__)
-+  target_link_options(coccl_plugin_sdp4bit PRIVATE
-+    --offload-arch=${COCCL_PLUGIN_ARCH})
++    add_library(coccl_plugin_sdp4bit SHARED ${COCCL_V8_SDP4BIT_SOURCES})
++    set_target_properties(coccl_plugin_sdp4bit PROPERTIES
++      OUTPUT_NAME sdp4bit
++      LIBRARY_OUTPUT_DIRECTORY "${COCCL_PLUGINS_OUTPUT_DIR}"
++      CXX_STANDARD 17
++      CXX_STANDARD_REQUIRED ON)
++    target_include_directories(coccl_plugin_sdp4bit PRIVATE
++      ${COCCL_V8_PLUGIN_ROOT}/sdp4bit/includes
++      ${COCCL_V8_PLUGIN_ROOT}/sdp4bit
++      ${COCCL_V8_PLUGIN_INCLUDES})
++    target_compile_definitions(coccl_plugin_sdp4bit PRIVATE
++      BF16_AVAILABLE HIP_ENABLE_WARP_SYNC_BUILTINS __HIP_PLATFORM_AMD__=1)
++    target_compile_options(coccl_plugin_sdp4bit PRIVATE
++      -w
++      -U__CUDA_NO_HALF_OPERATORS__
++      -U__CUDA_NO_HALF_CONVERSIONS__
++      -U__CUDA_NO_HALF2_OPERATORS__
++      -U__CUDA_NO_BFLOAT16_OPERATORS__
++      -U__CUDA_NO_BFLOAT16_CONVERSIONS__
++      -U__CUDA_NO_BFLOAT162_OPERATORS__
++      -U__CUDA_NO_BFLOAT162_CONVERSIONS__)
++    target_link_options(coccl_plugin_sdp4bit PRIVATE
++      --offload-arch=${COCCL_PLUGIN_ARCH})
++    list(APPEND COCCL_BUILTIN_PLUGIN_TARGETS coccl_plugin_sdp4bit)
++  endif()
 +
 +  add_custom_target(coccl_plugins ALL
-+    DEPENDS coccl_plugin_raw coccl_plugin_p2p coccl_plugin_sdp4bit)
++    DEPENDS ${COCCL_BUILTIN_PLUGIN_TARGETS})
 +endif()
 +
  ## Set RCCL link options
  ## Find out available memory
  execute_process(
-@@ -867,11 +1206,17 @@ else()
+@@ -867,11 +1212,17 @@ else()
      math(EXPR memory_in_gb "${memory_max_string} / 1024")
    endif()
  endif()
@@ -482,7 +488,7 @@ index 82113af..0698c11 100644
    endif()
    message(STATUS "Use ${num_linker_jobs} jobs for linking")
    target_link_options(rccl PRIVATE -parallel-jobs=${num_linker_jobs})       # Use multiple threads to link
-@@ -947,6 +1292,8 @@ file(COPY tools/msccl-unit-test-algorithms DESTINATION ${PROJECT_BINARY_DIR})
+@@ -947,6 +1298,8 @@ file(COPY tools/msccl-unit-test-algorithms DESTINATION ${PROJECT_BINARY_DIR})
  rocm_install(DIRECTORY ${PROJECT_BINARY_DIR}/msccl-algorithms DESTINATION ${CMAKE_INSTALL_DATADIR}/rccl)
  rocm_install(DIRECTORY ${PROJECT_BINARY_DIR}/msccl-unit-test-algorithms DESTINATION ${CMAKE_INSTALL_DATADIR}/rccl)
  
