@@ -114,6 +114,11 @@ Validation:
 SMOKE_BIN=/path/to/allgather ./scripts/smoke.sh 1n4r 67108864 5
 ```
 
+The default 1n4r profile forces compression and therefore needs
+`libdietgpu.so` installed; the script refuses to start and names the missing
+library if it is absent. For a native-only smoke of a freshly built library
+(no codecs yet), pass `SMOKE_CFG=configs/1n4r-native.toml`.
+
 ---
 
 ## Enabling lossless compression

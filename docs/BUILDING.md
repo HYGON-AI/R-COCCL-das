@@ -73,6 +73,9 @@ SMOKE_BIN=/path/to/allgather ./scripts/smoke.sh 1n4r 67108864 5
 
 The smoke run needs a CC-Bench-compatible AllGather binary; see
 [`scripts/smoke.sh`](../scripts/smoke.sh) for the flags and overrides.
+The default 1n4r profile forces compression, so install `libdietgpu.so` first;
+for a native-only smoke without codecs use
+`SMOKE_CFG=configs/1n4r-native.toml`.
 
 ## 6. Package a bundle
 

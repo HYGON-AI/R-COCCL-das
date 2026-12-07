@@ -110,6 +110,10 @@ prepare 和 build 两步；`scripts/package.sh` 组装可运行目录
 SMOKE_BIN=/path/to/allgather ./scripts/smoke.sh 1n4r 67108864 5
 ```
 
+默认的 1n4r 配置强制走压缩路径，因此需要先装好 `libdietgpu.so`；缺失时
+脚本会直接报错并指出缺哪个库。如果只想验证刚编好的库（还没有压缩器），
+设置 `SMOKE_CFG=configs/1n4r-native.toml` 做纯原生冒烟。
+
 ---
 
 ## 开启无损压缩
