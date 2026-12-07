@@ -29,6 +29,5 @@ This distribution contains modified versions of the following projects.
 
 ## Statement of changes
 
-Files added or modified by this project carry an SPDX identifier and, where
-practical, a short header describing the change. Original copyright and
-permission notices are retained in all derived files.
+Files added by this project carry an SPDX identifier where practical, and
+derived files keep their original copyright and permission notices.
