@@ -1,0 +1,214 @@
+#ifndef COCCL_PIPELINE_INTERNAL_H_
+#define COCCL_PIPELINE_INTERNAL_H_
+
+#include <stdint.h>
+
+#include "core/communication/coccl_frame_exchange.h"
+#include "core/compression/coccl_compressor_runtime.h"
+#include "core/pipeline/coccl_pipeline.h"
+
+// kCocclPipelineExplicitStages lives in coccl_pipeline.h: primitives size
+// their explicit stage arrays with it but do not include this header.
+constexpr int kCocclPipelinePhysicalStages = 10;
+constexpr int kCocclPipelineStageKindCount = 10;
+constexpr int kCocclPipelineMaxTemps = 9;
+constexpr int kCocclPipelineMaxDepth = 16;
+constexpr int kCocclPipelineRawRingSlots = 2;
+constexpr size_t kCocclPipelineSliceAlignment = 16;
+constexpr size_t kCocclPipelineAlignment = 256;
+
+struct cocclPipelineEdge {
+  void* ptr;
+  size_t bytes;
+  size_t totalElements;
+  ncclDataType_t datatype;
+  size_t logicalChunks;
+  void* compressor;
+  cocclCompressorFrameMetadata* frameMetadata;
+  size_t frameStrideBytes;
+};
+
+struct cocclPipelineStageOutput {
+  void* ptr;
+  size_t capacityBytes;
+  cocclCompressorFrameMetadata* frameMetadata;
+  size_t frameStrideBytes;
+};
+
+struct cocclPipelineFrameResources {
+  cocclCompressorFrameMetadata* sendMetadata;
+  cocclCompressorFrameMetadata* recvMetadata;
+  cocclFrameExchange* exchanges;
+  size_t metadataCapacity;
+  size_t exchangeCapacity;
+};
+
+struct cocclPipelineStageContext {
+  size_t rawSliceCount;
+  size_t rawSliceBytes;
+  size_t rawChunkBytes;
+  ncclDataType_t rawDatatype;
+  ncclComm_t ownerComm;
+  cocclPipelineFrameResources* frameResources;
+  cocclPipelineInputLayout inputLayout;
+  cocclPipelineOutputLayout outputLayout;
+  int nNodes;
+  int ranksPerNode;
+  const int* inputChunkPosition;
+  const int* outputChunkOwner;
+  cocclCompressorScope compressorScope;
+};
+
+enum cocclPipelineTempRole {
+  cocclPipelineTempInputStaging,
+  cocclPipelineTempCompressOutput,
+  cocclPipelineTempAllToAllOutput,
+  cocclPipelineTempAllGatherOutput,
+  cocclPipelineTempDecompReduceCompOutput,
+  cocclPipelineTempDecompressReduceOutput,
+  cocclPipelineTempReduceScatterOutput,
+  cocclPipelineTempSendRecvOutput,
+  cocclPipelineTempOutputStaging,
+};
+
+enum cocclPipelineWorkspaceKind {
+  cocclPipelineWorkspaceUnified,
+  cocclPipelineWorkspaceSplit,
+};
+
+enum cocclPipelineTempStorage {
+  cocclPipelineRegisteredArena,
+  cocclPipelineRawRing,
+};
+
+struct cocclPipelineTempPlan {
+  cocclPipelineTempRole role;
+  size_t offset;
+  size_t logicalBytes;
+  size_t alignedBytes;
+  size_t payloadBytes;
+  size_t frameMetadataOffset;
+  // Slice-relative offset of this temp's frame-metadata array when it lives in
+  // the dedicated slab past the temp windows; SIZE_MAX means it sits inside
+  // the temp itself (raw-ring storage).
+  size_t frameMetadataSliceOffset;
+  size_t frameMetadataBytes;
+  size_t frameStrideBytes;
+  // Non-zero when this temp holds only `ringFrames` frames of the stage
+  // output; payloadBytes is then frameStrideBytes x ringFrames and the
+  // executor must run the fused per-wave exchange+decode path. 0 keeps the
+  // full slice.
+  int ringFrames;
+  cocclPipelineTempStorage storage;
+};
+
+struct cocclPipelinePlan {
+  cocclPipelineWorkspaceKind workspaceKind;
+  int tempCount;
+  int inputStagingTemp;
+  int outputStagingTemp;
+  int stageOutputTemp[kCocclPipelineExplicitStages];
+  size_t stageOutputCapacityBytes[kCocclPipelineExplicitStages];
+  cocclPipelineTempPlan temps[kCocclPipelineMaxTemps];
+  size_t finalChunks;
+  size_t registeredSliceBytes;
+  size_t registeredBytes;
+  size_t rawBytes;
+  size_t totalBytes;
+};
+
+struct cocclPipelineSliceShape {
+  size_t elementOffset;
+  size_t elementCount;
+  size_t byteOffset;
+  size_t bytes;
+};
+
+struct cocclPipelineContext {
+  const cocclPipelineSpec* spec;
+  int depth;
+  cocclPipelineSliceShape slices[kCocclPipelineMaxDepth];
+  size_t maxSliceCount;
+  size_t maxSliceBytes;
+  size_t sliceStageOutputBytes[kCocclPipelineMaxDepth]
+                              [kCocclPipelineExplicitStages];
+  size_t sliceStageFrameStrideBytes[kCocclPipelineMaxDepth]
+                                   [kCocclPipelineExplicitStages];
+  cocclPipelineStageContext stageContext;
+  cocclPipelinePlan plan;
+};
+
+inline bool cocclPipelineCheckedMultiply(size_t lhs, size_t rhs,
+                                         size_t* result) {
+  if (lhs != 0 && rhs > SIZE_MAX / lhs) return false;
+  *result = lhs * rhs;
+  return true;
+}
+
+inline bool cocclPipelineCheckedAdd(size_t lhs, size_t rhs,
+                                    size_t* result) {
+  if (rhs > SIZE_MAX - lhs) return false;
+  *result = lhs + rhs;
+  return true;
+}
+
+inline bool cocclAlignPipelineBytes(size_t bytes, size_t* aligned) {
+  size_t padded = 0;
+  if (!cocclPipelineCheckedAdd(bytes, kCocclPipelineAlignment - 1,
+                               &padded)) {
+    return false;
+  }
+  *aligned = padded / kCocclPipelineAlignment * kCocclPipelineAlignment;
+  return true;
+}
+
+ncclResult_t cocclPreparePipeline(const cocclPipelineSpec* spec,
+                                  int requestedDepth,
+                                  cocclPipelineContext* context);
+ncclResult_t cocclPreparePipelineForSlice(
+    const cocclPipelineSpec* spec, size_t targetSliceBytes, int maxDepth,
+    cocclPipelineContext* context);
+ncclResult_t cocclPipelineUserBuffersRequireSerial(
+    const void* input, size_t inputChunks, void* output, size_t outputChunks,
+    size_t rawChunkBytes, int rank,
+    cocclPipelineInPlaceLayout inPlaceLayout, bool* requireSerial);
+ncclResult_t cocclPlanPipelineWorkspace(cocclPipelinePlan* plan, int depth);
+ncclResult_t cocclPipelineStageOutputChunks(
+    const cocclPipelineStage& stage, size_t inputChunks,
+    size_t* outputChunks);
+ncclResult_t cocclExecutePipelineStage(
+    const cocclPipelineStageContext* context,
+    const cocclPipelineStage* stage, cocclPipelineEdge* edge,
+    const cocclPipelineStageOutput* output, cudaStream_t stream);
+bool cocclPipelineStageUsesFrameExchange(
+    const cocclPipelineStage& stage, const cocclPipelineEdge& edge);
+ncclResult_t cocclPreparePipelineFrameExchange(
+    const cocclPipelineStageContext* context,
+    const cocclPipelineStage* stage, const cocclPipelineEdge* edge,
+    const cocclPipelineStageOutput* output, cudaStream_t stream);
+ncclResult_t cocclCommitPipelineFrameExchange(
+    const cocclPipelineStageContext* context,
+    const cocclPipelineStage* stage, cocclPipelineEdge* edge,
+    const cocclPipelineStageOutput* output, cudaStream_t stream);
+// P2b frame ring: read the full send/recv frame metadata once, before the
+// per-wave payload commits (cocclCommitPipelineFrameExchangeWave).
+ncclResult_t cocclReadPipelineFrameMetadata(
+    const cocclPipelineStageContext* context,
+    const cocclPipelineStage* stage, const cocclPipelineEdge* edge,
+    const cocclPipelineStageOutput* output, cudaStream_t stream);
+// Commits the payload of one all-gather wave: this rank's frame `wave` to every
+// peer and every peer's frame `wave` back. Peer p lands at
+// output->ptr + ((wave % waves) * nRanks + p) * stride; the send side is never
+// ringed. ringFrames must be waves * nRanks.
+ncclResult_t cocclCommitPipelineFrameExchangeWave(
+    const cocclPipelineStageContext* context,
+    const cocclPipelineStage* stage, cocclPipelineEdge* edge,
+    const cocclPipelineStageOutput* output, cudaStream_t stream,
+    int ringFrames, int waves, int wave);
+void cocclPipelineApplyReceivedFrame(
+    const cocclPipelineStage& stage,
+    const cocclCompressorFrameMetadata& metadata,
+    cocclPipelineEdge* edge, const cocclPipelineStageOutput& output);
+
+
+#endif

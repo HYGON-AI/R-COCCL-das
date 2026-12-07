@@ -1,0 +1,39 @@
+# COCCL profile: 1 node x 4 DCU (4 ranks, single node) - compression disabled.
+#
+# Measured on gfx936 / DTK 26.04: every compressed arm loses to native at
+# every size from 5 to 512 MiB on a single node.
+#   AG best 0.84x (p2p framework @512 MiB)   RS best 0.74x (split depth 2)
+#   A2A best 0.73x (p2p framework)           AR best 0.60x (tripleshot+dietgpu)
+# A single-node copy has no inter-node link to save bytes on, so the
+# hierarchical split only adds overhead.
+#
+# Launchers can equally set COCCL_ENABLE=0; this file keeps one valid config
+# path per topology.
+
+[runtime]
+mode = "normal"
+compression_threshold_bytes = 0
+
+[autotune]
+enabled = false
+all_gather_algorithm = "oneshot"
+reduce_scatter_algorithm = "oneshot"
+all_reduce_algorithm = "oneshot"
+
+[pipeline]
+depth = 1
+
+# No codec is loaded on this topology.
+[compressor_plugins]
+compressors = []
+
+[normal.all_gather.default]
+enabled = false
+[normal.reduce_scatter.default]
+enabled = false
+[normal.all_reduce.default]
+enabled = false
+[normal.all_to_all.default]
+enabled = false
+[normal.sendrecv.default]
+enabled = false

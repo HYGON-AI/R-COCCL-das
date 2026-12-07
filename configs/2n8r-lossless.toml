@@ -1,0 +1,98 @@
+# COCCL deployment profile: 2 nodes x 4 DCU (8 ranks, 4 per node).
+#
+# Lossless only: AllGather / AllToAll and integer reductions are bit-identical
+# to native; float reductions differ only by fp summation order. AllReduce uses
+# the framed pass-through codec (p2p, no compression) because dietgpu costs
+# ~5% there at this bandwidth.
+#
+#   AllGather      twoshot + dietgpu                          >= 32 MiB/rank
+#   ReduceScatter  twoshot + intra=native + inter=dietgpu     >= 64 MiB/rank
+#   AllToAll       dietgpu                                    >= 128 MiB/peer
+#   AllReduce      tripleshot + p2p (no codec)                >= 16 MiB
+#
+# threshold_bytes compares totalBytes() = size x nRanks for AG/RS/A2A
+# (nRanks = 8 here) and plain bytes for AR. The gate is
+# `bytes <= threshold -> native`, so each value is the largest size measured
+# as not worth compressing, not the smallest compressed size.
+#
+# library_path is resolved relative to this file: ../plugins is the bundle
+# layout produced by scripts/package.sh. Change it for other layouts.
+# Install libdietgpu.so there (from the coccl-codecs-dcu repository) before
+# running.
+
+[runtime]
+mode = "normal"
+compression_threshold_bytes = 0
+
+[autotune]
+enabled = false
+all_gather_algorithm = "twoshot"
+reduce_scatter_algorithm = "twoshot"
+all_reduce_algorithm = "tripleshot"
+
+[pipeline]
+depth = 1
+
+[compressor_plugins]
+compressors = ["dietgpu", "p2p"]
+library_path = "../plugins"
+
+# ---- AllGather -------------------------------------------------------------
+[normal.all_gather]
+threshold_bytes = 268435456          # 32 MiB/rank x 8 ranks
+[normal.all_gather.default]
+compressor = "dietgpu"
+[normal.all_gather.default.config]
+probBits = 10
+[normal.all_gather.intra]
+compressor = "dietgpu"
+[normal.all_gather.intra.config]
+probBits = 10
+[normal.all_gather.inter]
+compressor = "dietgpu"
+[normal.all_gather.inter.config]
+probBits = 10
+
+# ---- ReduceScatter ---------------------------------------------------------
+# intra leg = native ncclReduceScatter on the node child communicator
+# inter leg = framed dietgpu
+[normal.reduce_scatter]
+threshold_bytes = 536870912          # 64 MiB/rank x 8 ranks
+# default scope is the flat/oneshot fallback used when hierarchy is unavailable
+[normal.reduce_scatter.default]
+compressor = "dietgpu"
+[normal.reduce_scatter.default.config]
+probBits = 10
+[normal.reduce_scatter.intra]
+enabled = false
+[normal.reduce_scatter.inter]
+compressor = "dietgpu"
+[normal.reduce_scatter.inter.config]
+probBits = 10
+
+# ---- AllToAll --------------------------------------------------------------
+[normal.all_to_all]
+threshold_bytes = 1073741824         # 128 MiB/peer x 8 ranks
+[normal.all_to_all.default]
+compressor = "dietgpu"
+[normal.all_to_all.default.config]
+probBits = 10
+[normal.all_to_all.intra]
+compressor = "dietgpu"
+[normal.all_to_all.intra.config]
+probBits = 10
+
+# ---- AllReduce -------------------------------------------------------------
+# threshold_bytes is NOT scaled by ranks for AllReduce.
+[normal.all_reduce]
+threshold_bytes = 134217728          # 128 MiB
+[normal.all_reduce.default]
+compressor = "p2p"
+[normal.all_reduce.intra]
+compressor = "p2p"
+[normal.all_reduce.inter]
+compressor = "p2p"
+
+# ---- SendRecv: native ------------------------------------------------------
+[normal.sendrecv.default]
+enabled = false

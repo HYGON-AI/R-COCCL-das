@@ -1,0 +1,28 @@
+# Build outputs
+build/
+build-*/
+*.o
+*.so
+*.so.*
+*.a
+
+# Vendor RCCL tree
+rccl/
+rccl-fork/
+
+# Runtime bundles
+plugins/
+lib/
+
+# Test artifacts
+*.log
+*.dump
+*.bin
+results/
+frozen-*/
+
+# Editor / Python
+*.swp
+*~
+__pycache__/
+*.pyc

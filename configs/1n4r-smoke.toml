@@ -1,0 +1,74 @@
+# COCCL verification profile: 1 node x 4 DCU, forced compression.
+#
+# Every collective uses the flat/oneshot algorithm (single node -> the intra
+# scope applies) with dietgpu and threshold 0, so every call is compressed.
+# Purpose: native-vs-dietgpu bit comparison on one node. Not a deploy config.
+#
+# library_path is resolved relative to this file (../plugins is the
+# package.sh layout). Install libdietgpu.so there first.
+
+[runtime]
+mode = "normal"
+compression_threshold_bytes = 0
+
+[autotune]
+enabled = false
+all_gather_algorithm = "oneshot"
+reduce_scatter_algorithm = "oneshot"
+all_reduce_algorithm = "oneshot"
+
+[pipeline]
+depth = 1
+
+[compressor_plugins]
+compressors = ["dietgpu"]
+library_path = "../plugins"
+
+[normal.all_gather]
+threshold_bytes = 0
+[normal.all_gather.default]
+compressor = "dietgpu"
+[normal.all_gather.default.config]
+probBits = 10
+[normal.all_gather.intra]
+compressor = "dietgpu"
+[normal.all_gather.intra.config]
+probBits = 10
+[normal.all_gather.inter]
+compressor = "dietgpu"
+[normal.all_gather.inter.config]
+probBits = 10
+
+[normal.reduce_scatter]
+threshold_bytes = 0
+[normal.reduce_scatter.default]
+compressor = "dietgpu"
+[normal.reduce_scatter.default.config]
+probBits = 10
+[normal.reduce_scatter.intra]
+compressor = "dietgpu"
+[normal.reduce_scatter.intra.config]
+probBits = 10
+[normal.reduce_scatter.inter]
+compressor = "dietgpu"
+[normal.reduce_scatter.inter.config]
+probBits = 10
+
+[normal.all_reduce]
+threshold_bytes = 0
+[normal.all_reduce.default]
+compressor = "dietgpu"
+[normal.all_reduce.default.config]
+probBits = 10
+[normal.all_reduce.intra]
+compressor = "dietgpu"
+[normal.all_reduce.intra.config]
+probBits = 10
+[normal.all_reduce.inter]
+compressor = "dietgpu"
+[normal.all_reduce.inter.config]
+probBits = 10
+
+# ---- SendRecv: native ------------------------------------------------------
+[normal.sendrecv.default]
+enabled = false

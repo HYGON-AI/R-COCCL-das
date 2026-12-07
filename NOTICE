@@ -1,0 +1,34 @@
+# NOTICE
+
+This distribution contains modified versions of the following projects.
+
+## COCCL
+
+- Origin: NVIDIA COCCL (https://github.com/NVIDIA/coccl)
+- License: BSD-3-Clause
+- Copyright: Copyright (c) 2015-2020, NVIDIA Corporation
+- Modifications: ported the compression runtime to Hygon DCU (HIP), replaced
+  the transport integration with an RCCL 2.22.3 source-level extension,
+  added the DCU buffer backends, the compressor ABI 9 plugin SDK, the
+  intra/inter hierarchical pipeline, and the fallback diagnostics.
+
+## RCCL
+
+- Origin: Advanced Micro Devices, Inc. RCCL 2.22.3
+- License: BSD-3-Clause
+- Copyright: Copyright (c) 2019-2024, Advanced Micro Devices, Inc.
+- Modifications: none in this repository. The integration is delivered as a
+  patch applied by the user to the vendor RCCL source tree; patch content is
+  described in `patches/README.md`.
+
+## Third-party components
+
+- Hygon DTK is a build/runtime dependency and is not redistributed here.
+- External compressor plugins (for example DietGPU) are separate works with
+  their own licenses; see the `coccl-codecs-dcu` repository.
+
+## Statement of changes
+
+Files added or modified by this project carry an SPDX identifier and, where
+practical, a short header describing the change. Original copyright and
+permission notices are retained in all derived files.

@@ -1,0 +1,81 @@
+# COCCL verification profile: 2 nodes x 4 DCU (8 ranks, 4 per node).
+#
+# Same algorithms as 2n8r-lossless.toml but every threshold is 0, so every
+# call takes the compressed path. Use this only for native-vs-compressed
+# comparison; it is not a deployment profile.
+#
+# library_path is resolved relative to this file (../plugins is the
+# package.sh layout). Install libdietgpu.so there first.
+
+[runtime]
+mode = "normal"
+compression_threshold_bytes = 0
+
+[autotune]
+enabled = false
+all_gather_algorithm = "twoshot"
+reduce_scatter_algorithm = "twoshot"
+all_reduce_algorithm = "tripleshot"
+
+[pipeline]
+depth = 1
+
+[compressor_plugins]
+compressors = ["dietgpu", "p2p"]
+library_path = "../plugins"
+
+# ---- AllGather -------------------------------------------------------------
+[normal.all_gather]
+threshold_bytes = 0
+[normal.all_gather.default]
+compressor = "dietgpu"
+[normal.all_gather.default.config]
+probBits = 10
+[normal.all_gather.intra]
+compressor = "dietgpu"
+[normal.all_gather.intra.config]
+probBits = 10
+[normal.all_gather.inter]
+compressor = "dietgpu"
+[normal.all_gather.inter.config]
+probBits = 10
+
+# ---- ReduceScatter ---------------------------------------------------------
+[normal.reduce_scatter]
+threshold_bytes = 0
+[normal.reduce_scatter.default]
+compressor = "dietgpu"
+[normal.reduce_scatter.default.config]
+probBits = 10
+[normal.reduce_scatter.intra]
+enabled = false
+[normal.reduce_scatter.inter]
+compressor = "dietgpu"
+[normal.reduce_scatter.inter.config]
+probBits = 10
+
+# ---- AllToAll --------------------------------------------------------------
+[normal.all_to_all]
+threshold_bytes = 0
+[normal.all_to_all.default]
+compressor = "dietgpu"
+[normal.all_to_all.default.config]
+probBits = 10
+[normal.all_to_all.intra]
+compressor = "dietgpu"
+[normal.all_to_all.intra.config]
+probBits = 10
+
+# ---- AllReduce -------------------------------------------------------------
+[normal.all_reduce]
+threshold_bytes = 0
+[normal.all_reduce.default]
+compressor = "p2p"
+[normal.all_reduce.intra]
+compressor = "p2p"
+[normal.all_reduce.inter]
+compressor = "p2p"
+
+# ---- SendRecv: native ------------------------------------------------------
+[normal.sendrecv.default]
+enabled = false

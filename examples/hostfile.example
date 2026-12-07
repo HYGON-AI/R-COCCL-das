@@ -1,0 +1,4 @@
+# MPI host file for the two-node reference topology (4 ranks per node).
+# Replace the host names with your own; keep 4 slots per node for 2n8r.
+node-a slots=4
+node-b slots=4
