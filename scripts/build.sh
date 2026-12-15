@@ -4,7 +4,8 @@
 #   ./scripts/build.sh /path/to/rccl [jobs]
 #
 # Produces build-extend/librccl.so.1.0 and the in-tree plugins
-# build-extend/coccl_plugins/lib{raw,p2p}.so.
+# build-extend/coccl_plugins/lib{raw,p2p}.so. `make new` uses this script and
+# then stages the artifacts into build/{lib,include,plugins,cfg}.
 set -euo pipefail
 
 RCCL=${1:-${RCCL_DIR:-}}

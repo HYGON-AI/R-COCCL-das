@@ -26,3 +26,15 @@ frozen-*/
 *~
 __pycache__/
 *.pyc
+
+# calibrate
+calibrate-results/
+configs/calibrated-*.toml
+tools/calibrate/calibrate
+tools/calibrate/sweep.toml
+
+# Local cluster hostfile
+hostfile
+
+# Packaged bundles
+dist/

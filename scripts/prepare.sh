@@ -4,6 +4,9 @@
 #
 #   ./scripts/prepare.sh /path/to/rccl
 #
+# Safe to run repeatedly: if the patch is already applied the script skips the
+# patch step and only refreshes src/coccl-extend from this repository.
+#
 # The tree must be Hygon custom-rccl r-coccl-2.22.3 (commit 75036cd) or a clean
 # RCCL 2.22.3. A different base is refused unless COCCL_ALLOW_BASE_MISMATCH=1.
 set -euo pipefail
@@ -51,12 +54,17 @@ if git -C "$RCCL" rev-parse --git-dir >/dev/null 2>&1; then
   fi
 fi
 
-# ---- apply the integration patch -------------------------------------------
-echo "==> applying $PATCH to $RCCL"
+# ---- apply the integration patch (idempotent) ------------------------------
 if git -C "$RCCL" apply --check "$PATCH" 2>/dev/null; then
+  echo "==> applying $PATCH to $RCCL"
   git -C "$RCCL" apply "$PATCH"
 elif (cd "$RCCL" && patch -p1 --forward --dry-run < "$PATCH" >/dev/null 2>&1); then
+  echo "==> applying $PATCH to $RCCL"
   (cd "$RCCL" && patch -p1 --forward < "$PATCH")
+elif git -C "$RCCL" apply --reverse --check "$PATCH" 2>/dev/null; then
+  echo "==> integration patch already applied to $RCCL"
+elif (cd "$RCCL" && patch -p1 --reverse --dry-run < "$PATCH" >/dev/null 2>&1); then
+  echo "==> integration patch already applied to $RCCL"
 else
   echo "error: the integration patch does not apply to this tree" >&2
   echo "       it is generated against custom-rccl r-coccl-2.22.3 ($want_commit)" >&2
@@ -68,5 +76,4 @@ echo "==> installing src/coccl-extend"
 rm -rf "$RCCL/src/coccl-extend"
 cp -a "$ROOT/src/coccl-extend" "$RCCL/src/"
 
-echo "==> done"
-echo "    cd $RCCL && make -j\"\$(nproc)\" new"
+echo "==> prepared $RCCL"

@@ -59,9 +59,10 @@ it to 1.
 | `retention_high_bytes`, `retention_target_bytes` | VMM retention policy |
 | `window_bytes` | process-level VA window size; `0` disables the window |
 
-`COCCL_BUFFER_BACKEND` overrides `backend`. The default is `legacy`; the `vmm`
-backend is validated for correctness and memory footprint, and VMM memory is
-never registered with `ncclCommRegister`.
+`COCCL_BUFFER_BACKEND` overrides `backend`. The default `legacy` backend is the
+recommended choice; `vmm` is functional but experimental (its retained-address
+reclaim tradeoff was not accepted for production). VMM memory is never
+registered with `ncclCommRegister`.
 
 ### `[compressor_plugins]`
 
@@ -142,6 +143,12 @@ smallest compressed size. The byte count seeing the gate is:
 `[runtime].compression_threshold_bytes` is the default; a per-collective value
 overrides it. Thresholds are topology-specific: the shipped values were
 measured on 8 ranks and must be re-calibrated for other rank counts.
+
+To measure thresholds on the machine in front of you, build the runtime with
+`make new`, then run `make calibrate-run SWEEP=tools/calibrate/sweep.toml`
+(plan example in `tools/calibrate/sweep.toml.example`). Calibration measures
+the built library with the plugins in `build/plugins` (override with
+`[sweep] library_path`) and writes `configs/calibrated-<host>-<case>.toml`.
 
 ## Environment variables
 

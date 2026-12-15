@@ -498,10 +498,10 @@ index 82113af..89e2e09 100644
  set (BUILT_IN_XML_SOURCE_DIR "${PROJECT_BINARY_DIR}/built-in-topo")
  set (BUILT_IN_XML_MAPPING_FILE "${BUILT_IN_XML_SOURCE_DIR}/topo_mapping_default.xml")
 diff --git a/Makefile b/Makefile
-index caed3d4..602b051 100644
+index caed3d4..0357172 100644
 --- a/Makefile
 +++ b/Makefile
-@@ -1,31 +1,168 @@
+@@ -1,31 +1,189 @@
 +# ============================================================================
 +# RCCL + COCCL build dispatcher
  #
@@ -516,6 +516,8 @@ index caed3d4..602b051 100644
 +#                     old-ABI sdp4bit_dcu plugin) -> build-legacy/
 +#   make off          plain RCCL, both COCCL layers compiled out -> build-plain/
 +#   make plugin       rebuild only the COCCL plugins of MODE (default new)
++#   make p2p          build only build-extend/coccl_plugins/libp2p.so
++#   make raw          build only build-extend/coccl_plugins/libraw.so
 +#   make rccl         rebuild only librccl (skip the sdp4bit plugin)
 +#   make dietgpu      build the dietgpu plugin against this build tree
 +#   make install      build and install the mode selected by MODE
@@ -641,7 +643,7 @@ index caed3d4..602b051 100644
 +
 +CMAKE_ARGS_STAMP = $(BUILD_DIR)/.coccl-cmake-args
 +
-+.PHONY: all new legacy off build configure rccl plugin dietgpu install clean help
++.PHONY: all new legacy off build configure rccl plugin p2p raw dietgpu install clean help
 +
 +all: new
 +
@@ -682,6 +684,25 @@ index caed3d4..602b051 100644
 +	@echo "=== rebuilding COCCL plugins: MODE=$(MODE) dir=$(BUILD_DIR) target=$(PLUGIN_TARGET) arch=$(COCCL_PLUGIN_ARCH) ==="
 +	+$(CMAKE) --build $(BUILD_DIR) -j $(JOBS) --target $(PLUGIN_TARGET)
 +
++# Single built-in plugins (MODE=new only). Handy when only the plugin source
++# changed: skips librccl and the other plugins. Arch comes from ARCH= /
++# COCCL_PLUGIN_ARCH= exactly like `make plugin`, so run e.g.
++#   make p2p ARCH=gfx936
++# on the machine that will load it.
++# MODE is checked before configure so `make p2p MODE=legacy` has no side
++# effects; the configure step is then run through the make target.
++p2p:
++	@if [ "$(MODE)" != "new" ]; then echo "make p2p: only available with MODE=new (got $(MODE))" >&2; exit 1; fi
++	@$(MAKE) --no-print-directory configure
++	@echo "=== building libp2p.so: dir=$(BUILD_DIR) arch=$(COCCL_PLUGIN_ARCH) ==="
++	+$(CMAKE) --build $(BUILD_DIR) -j $(JOBS) --target coccl_plugin_p2p
++
++raw:
++	@if [ "$(MODE)" != "new" ]; then echo "make raw: only available with MODE=new (got $(MODE))" >&2; exit 1; fi
++	@$(MAKE) --no-print-directory configure
++	@echo "=== building libraw.so: dir=$(BUILD_DIR) arch=$(COCCL_PLUGIN_ARCH) ==="
++	+$(CMAKE) --build $(BUILD_DIR) -j $(JOBS) --target coccl_plugin_raw
++
 +# dietgpu lives in its own CMake project but links against this build tree's
 +# headers; build it with the same arch and parallelism.
 +dietgpu: configure
@@ -697,7 +718,7 @@ index caed3d4..602b051 100644
 +	rm -rf build-extend build-legacy build-plain
 +
 +help:
-+	@sed -n '2,44p' $(firstword $(MAKEFILE_LIST)) | sed 's/^# \{0,1\}//'
++	@sed -n '2,46p' $(firstword $(MAKEFILE_LIST)) | sed 's/^# \{0,1\}//'
 diff --git a/src/collectives.cc b/src/collectives.cc
 index 5fede7c..6e26ba9 100644
 --- a/src/collectives.cc
@@ -1629,15 +1650,3 @@ index cb90aef..b3ae77f 100644
 -#endif // end include guard
 \ No newline at end of file
 +#endif // end include guard
-diff --git a/src/register.cc b/src/register.cc
-index 980df6e..12a1851 100644
---- a/src/register.cc
-+++ b/src/register.cc
-@@ -110,6 +110,7 @@ NCCL_PARAM(LocalRegister, "LOCAL_REGISTER", 1);
- 
- ncclResult_t ncclRegister(struct ncclComm* comm, void* data, size_t size, void** handle) {
-   if (!ncclParamLocalRegister()) return ncclSuccess;
-+  INFO(NCCL_INIT, "Registering %p size %zu", data, size);
-   struct ncclRegCache* cache = &comm->regCache;
-   uintptr_t pageSize = cache->pageSize;
-   uintptr_t addr = (uintptr_t)data & -pageSize;

@@ -24,6 +24,88 @@ bool boundaryTemp(const cocclPipelinePlan& plan, int temp) {
   return temp == plan.inputStagingTemp || temp == plan.outputStagingTemp;
 }
 
+// Temps whose bytes are delivered by the p2p receive path (frame exchange or
+// native alltoall/allgather). In rccl 2.22.3 a registered (direct/user-buffer)
+// receive is posted and completed by the proxy thread, gated by the p2p credit
+// handshake rather than by the compute stream position of the stage that issued
+// it. The payload can therefore land in the user buffer while an earlier stage
+// is still reading the temp the ping-pong bank overlapped with it. That is
+// exactly what poisoned ReduceScatter->compress->alltoall: the alltoall receive
+// (a peer's compressed bytes) landed inside the reduce-scatter output the
+// compress stage was reading, and sdp4bit turned the stray bytes into NaNs.
+// Give these temps their own window past the bank instead of aliasing them.
+bool networkRecvTemp(const cocclPipelineTempPlan& temp) {
+  switch (temp.role) {
+    case cocclPipelineTempAllToAllOutput:
+    case cocclPipelineTempAllGatherOutput:
+    case cocclPipelineTempSendRecvOutput:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Assigns every network-receive temp its own slot in a window appended after
+// the ping-pong bank and grows registeredSliceBytes to cover it. Must run after
+// the bank is laid out and before relocateFrameMetadata, which appends its own
+// slab at the end of registeredSliceBytes.
+bool isolateNetworkRecvTemps(cocclPipelinePlan* plan, size_t bankBytes) {
+  size_t cursor = bankBytes;
+  for (int temp = 0; temp < plan->tempCount; ++temp) {
+    cocclPipelineTempPlan& item = plan->temps[temp];
+    if (!networkRecvTemp(item)) continue;
+    size_t at = 0;
+    if (!cocclAlignPipelineBytes(cursor, &at)) return false;
+    item.storage = cocclPipelineRegisteredArena;
+    item.offset = at;
+    if (!cocclPipelineCheckedAdd(at, item.alignedBytes, &cursor)) {
+      return false;
+    }
+  }
+  plan->registeredSliceBytes = cursor;
+  return true;
+}
+
+// Bank size for the remaining (non-network-receive) temps: a temp must never
+// overlap the one placed next to it, so the bank covers the largest single temp
+// and the largest sum of consecutively placed temps. Consecutively placed means
+// consecutive in this list, which is what the alternating offsets below use.
+bool pingPongBankBytes(const cocclPipelinePlan& plan, size_t* bankBytes) {
+  size_t bank = 0;
+  size_t previous = 0;
+  bool havePrevious = false;
+  for (int temp = 0; temp < plan.tempCount; ++temp) {
+    const cocclPipelineTempPlan& item = plan.temps[temp];
+    if (item.storage == cocclPipelineRawRing || networkRecvTemp(item)) continue;
+    if (item.alignedBytes > bank) bank = item.alignedBytes;
+    if (havePrevious) {
+      size_t adjacentBytes = 0;
+      if (!cocclPipelineCheckedAdd(previous, item.alignedBytes,
+                                   &adjacentBytes)) {
+        return false;
+      }
+      if (adjacentBytes > bank) bank = adjacentBytes;
+    }
+    previous = item.alignedBytes;
+    havePrevious = true;
+  }
+  *bankBytes = bank;
+  return true;
+}
+
+// Alternating low/high placement inside the bank for the non-network temps;
+// network receivers are skipped (isolateNetworkRecvTemps places them later).
+void placePingPongTemps(cocclPipelinePlan* plan) {
+  int position = 0;
+  for (int temp = 0; temp < plan->tempCount; ++temp) {
+    cocclPipelineTempPlan& item = plan->temps[temp];
+    if (item.storage == cocclPipelineRawRing || networkRecvTemp(item)) continue;
+    item.storage = cocclPipelineRegisteredArena;
+    item.offset = position++ % 2 == 0
+        ? 0 : plan->registeredSliceBytes - item.alignedBytes;
+  }
+}
+
 // Frame metadata is exchanged into the temp it describes, so it used to live at
 // the end of the temp's payload. Adjacent temps share overlapping bank windows
 // (the planner only bounds neighbours), so that slot could land inside another
@@ -61,26 +143,14 @@ bool buildUnifiedWorkspace(const cocclPipelinePlan& logical, int depth,
                            cocclPipelinePlan* candidate) {
   *candidate = logical;
   candidate->workspaceKind = cocclPipelineWorkspaceUnified;
-  candidate->registeredSliceBytes = candidate->temps[0].alignedBytes;
   candidate->rawBytes = 0;
 
-  for (int temp = 1; temp < candidate->tempCount; ++temp) {
-    size_t adjacentBytes = 0;
-    if (!cocclPipelineCheckedAdd(
-            candidate->temps[temp - 1].alignedBytes,
-            candidate->temps[temp].alignedBytes, &adjacentBytes)) {
-      return false;
-    }
-    if (adjacentBytes > candidate->registeredSliceBytes) {
-      candidate->registeredSliceBytes = adjacentBytes;
-    }
-  }
-
-  for (int temp = 0; temp < candidate->tempCount; ++temp) {
-    cocclPipelineTempPlan& item = candidate->temps[temp];
-    item.storage = cocclPipelineRegisteredArena;
-    item.offset = temp % 2 == 0
-        ? 0 : candidate->registeredSliceBytes - item.alignedBytes;
+  size_t bankBytes = 0;
+  if (!pingPongBankBytes(*candidate, &bankBytes)) return false;
+  candidate->registeredSliceBytes = bankBytes;
+  placePingPongTemps(candidate);
+  if (!isolateNetworkRecvTemps(candidate, candidate->registeredSliceBytes)) {
+    return false;
   }
   if (!relocateFrameMetadata(candidate)) return false;
   if (!cocclPipelineCheckedMultiply(candidate->registeredSliceBytes,
@@ -117,34 +187,17 @@ bool buildSplitWorkspace(const cocclPipelinePlan& logical, int depth,
     }
   }
 
-  int previous = -1;
+  size_t bankBytes = 0;
+  if (!pingPongBankBytes(*candidate, &bankBytes)) return false;
+  bool haveArenaTemp = false;
   for (int temp = 0; temp < candidate->tempCount; ++temp) {
-    if (boundaryTemp(*candidate, temp)) continue;
-    if (previous < 0) {
-      candidate->registeredSliceBytes =
-          candidate->temps[temp].alignedBytes;
-    } else {
-      size_t adjacentBytes = 0;
-      if (!cocclPipelineCheckedAdd(
-              candidate->temps[previous].alignedBytes,
-              candidate->temps[temp].alignedBytes, &adjacentBytes)) {
-        return false;
-      }
-      if (adjacentBytes > candidate->registeredSliceBytes) {
-        candidate->registeredSliceBytes = adjacentBytes;
-      }
-    }
-    previous = temp;
+    if (!boundaryTemp(*candidate, temp)) { haveArenaTemp = true; break; }
   }
-  if (previous < 0) return false;
-
-  int corePosition = 0;
-  for (int temp = 0; temp < candidate->tempCount; ++temp) {
-    if (boundaryTemp(*candidate, temp)) continue;
-    cocclPipelineTempPlan& item = candidate->temps[temp];
-    item.storage = cocclPipelineRegisteredArena;
-    item.offset = corePosition++ % 2 == 0
-        ? 0 : candidate->registeredSliceBytes - item.alignedBytes;
+  if (!haveArenaTemp) return false;
+  candidate->registeredSliceBytes = bankBytes;
+  placePingPongTemps(candidate);
+  if (!isolateNetworkRecvTemps(candidate, candidate->registeredSliceBytes)) {
+    return false;
   }
   if (!relocateFrameMetadata(candidate)) return false;
   if (!cocclPipelineCheckedMultiply(candidate->registeredSliceBytes,

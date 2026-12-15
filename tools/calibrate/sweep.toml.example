@@ -1,0 +1,45 @@
+# Calibration plan. Every field has a default (see README); only a [[case]]
+# is required, and even [[case]] alone works (defaults to 1n4r, local mpirun).
+# Copy to sweep.toml and edit:
+#
+#   cp tools/calibrate/sweep.toml.example tools/calibrate/sweep.toml
+#   make calibrate-run SWEEP=tools/calibrate/sweep.toml
+
+[[case]]
+nodes = 2
+ranks_per_node = 4
+# Multi-node only: one node per line, e.g. "node-a slots=4". Not needed
+# for nodes = 1, nor when mpi = "srun".
+hostfile = "/path/to/hostfile"
+
+# compressors: codecs to compare (dietgpu, p2p, ...). Omit -> auto-detect the
+# plugins installed in library_path; lossy ones (sdp4bit) must be listed.
+# compressors = ["dietgpu"]
+
+# Optional per case:
+#
+# depth = [1, 2]         # compare pipeline depths (1..16); the measured
+#                        # winner is written into the single profile for this
+#                        # case. Default [1].
+# algorithms = ["oneshot", "twoshot"]   # AllGather/ReduceScatter axis
+# ar_algorithm = ["oneshot", "twoshot", "tripleshot"]  # AllReduce axis
+#                        # (defaults cover every shot; pin one value to save time)
+# sizes = "32M,128M,512M"   # per-rank ladder to evaluate, override the global
+# probe_sizes = "32M,512M"  # sizes actually measured; the rest is interpolated
+#                           # per variant. Default: 3 points of sizes. Set
+#                           # equal to sizes for an exhaustive scan.
+# primitives = "allgather,allreduce"    # default: all four
+# name = "my-case"         # default: "<nodes>n<ranks>r", duplicates get _1, _2
+
+# Optional global overrides (defaults shown in README):
+#
+# [sweep]
+# sizes = "8M,16M,32M,64M,128M,256M,512M"
+# probe_sizes = "8M,64M,512M"   # measured subset; default is 3 points of sizes
+# library_path = "build/plugins" # codec directory, relative to the repo root
+# repeats = 2                   # >1 on a noisy machine
+# depth = [1, 2]                # compared for every case
+# mpi = "srun"                  # Slurm; default "mpirun"
+# calibrate_binary = "/shared/calibrate-2n4r/bin/calibrate"   # non-shared fs
+# sync_cmd = "rsync -a /shared/calibrate-2n4r/ node-b:/shared/calibrate-2n4r/"
+#                               # run before every launch to mirror the tree

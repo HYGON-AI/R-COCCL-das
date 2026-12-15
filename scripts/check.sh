@@ -1,27 +1,28 @@
 #!/usr/bin/env bash
-# Validate a build tree or a packaged directory without running a collective:
+# Validate a staged build or packaged bundle without running a collective:
 #   - library and plugin files exist and resolve all shared-library deps
 #   - every plugin exports cocclGetCompressorPlugin
 #   - the library and every plugin can be dlopen'ed
 #
-#   ./scripts/check.sh /path/to/prepared-rccl   (build tree)
-#   ./scripts/check.sh /opt/coccl               (package.sh output)
+#   ./scripts/check.sh /path/to/build        (make new output)
+#   ./scripts/check.sh /opt/coccl            (package.sh output)
+#   ./scripts/check.sh /path/to/prepared-rccl  (raw RCCL build tree)
 set -u
 
-DIR=${1:-${RCCL_DIR:-}}
+DIR=${1:-${BUILD_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/build}}
 if [ -z "$DIR" ] || [ ! -d "$DIR" ]; then
-  echo "usage: $0 /path/to/prepared-rccl-or-package" >&2
+  echo "usage: $0 /path/to/build-or-package" >&2
   exit 2
 fi
 DIR=$(cd -- "$DIR" && pwd)
-if [ -f "$DIR/build-extend/librccl.so.1.0" ]; then
-  LIB=$DIR/build-extend/librccl.so.1.0
-  PLUGDIR=$DIR/build-extend/coccl_plugins
-elif [ -f "$DIR/lib/librccl.so.1.0" ]; then
+if [ -f "$DIR/lib/librccl.so.1.0" ]; then
   LIB=$DIR/lib/librccl.so.1.0
   PLUGDIR=$DIR/plugins
+elif [ -f "$DIR/build-extend/librccl.so.1.0" ]; then
+  LIB=$DIR/build-extend/librccl.so.1.0
+  PLUGDIR=$DIR/build-extend/coccl_plugins
 else
-  echo "FAIL no librccl.so.1.0 under $DIR" >&2
+  echo "FAIL no librccl.so.1.0 under $DIR (run 'make new')" >&2
   exit 1
 fi
 fail=0
