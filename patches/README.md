@@ -15,11 +15,11 @@ What it changes:
 - entry hooks: `ncclGroupStart`/`ncclGroupEnd` and the collective entry points
   (`ncclAllGather`, `ncclReduceScatter`, `ncclAllReduce`, `ncclAllToAll`) gain
   a `COCCL_IMPL_EXTEND`-guarded dispatch into the runtime;
-- DCU graph fixes required by the compression path;
-- device codegen adjustments needed by the DCU toolchain.
+- HCU graph fixes required by the compression path;
+- device codegen adjustments needed by the HCU toolchain.
 
 This release line uses `make new` (`COCCL_IMPL=extend`) only; `make legacy`
-builds the old Haiguang layer for the development tree and is not supported by
+builds the legacy HCU layer for the development tree and is not supported by
 the public runtime or tests.
 
 The runtime itself is not in the patch; `prepare.sh` copies `src/coccl-extend`

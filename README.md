@@ -1,6 +1,6 @@
-# rccl-coccl-dcu
+# R-COCCL-das
 
-**Lossless collective-communication compression for RCCL 2.22.3 on Hygon DCU (gfx936).**
+**Lossless collective-communication compression for RCCL 2.22.3 on Hygon HCU (gfx936).**
 [简体中文](README.zh-CN.md)
 
 This is the runtime half of COCCL: it patches an RCCL 2.22.3 source tree,
@@ -14,7 +14,7 @@ runtime also ships two zero-compression pass-through plugins (`raw`, `p2p`).
 You need both repositories for useful compression.
 
 ```
-rccl-coccl-dcu (this repo)                    coccl-codecs-dcu
+R-COCCL-das (this repo)                    coccl-codecs-dcu
   patches RCCL + builds librccl.so             builds libdietgpu.so, libsdp4bit.so
   ships libraw.so / libp2p.so      <──────     make new copies them into build/plugins/
   loads lib<name>.so from library_path
@@ -26,19 +26,19 @@ rccl-coccl-dcu (this repo)                    coccl-codecs-dcu
 
 | Component | Requirement |
 |---|---|
-| Hardware | Hygon DCU, gfx936 |
+| Hardware | Hygon HCU, gfx936 |
 | Stack | DTK 26.04 (`hipcc`, HIP runtime), CMake ≥ 3.21, C++17, GNU make |
 | RCCL source | Hygon `custom-rccl`, branch `r-coccl-2.22.3`, commit `75036cd` (RCCL 2.22.3) |
 | Optional | MPI (`mpicc`/`mpirun`) for tests and smoke runs |
 
-Base pin and ABI version are recorded in [`BASE`](BASE). Clone the base tree
-once:
+This repository keeps the historical name `R-COCCL-das` because it distributes
+an RCCL integration patch and the COCCL runtime, not an RCCL fork.
 
-```bash
-git clone http://developer.sourcefind.cn/codes/OpenDAS/custom-rccl.git \
-    -b r-coccl-2.22.3 rccl
-cd rccl && git checkout 75036cd
-```
+The exact patch target is the Hygon `custom-rccl` revision recorded in
+[`BASE`](BASE), not just any checkout of RCCL 2.22.3. The recorded public mirror
+currently does not advertise the documented branch. Obtain the matching
+checkout from the maintainers, then set `RCCL_SRC` to its path. See
+[third-party source status](THIRD_PARTY_NOTICES.md) for details.
 
 ---
 
@@ -88,7 +88,7 @@ Variables: `RCCL_SRC`, `CODECS_DIR`, `JOBS`, `BUILD_DIR`, `OUT`, `HIP_ARCH`,
 `MPI_HOME` (for `mpicc`/`mpirun` outside `PATH`), and for smoke `TOPO`
 (`1n4r`/`2n8r`), `SIZE`, `ITERS`, `HOSTFILE`, `SMOKE_CFG`.
 Do not use `make legacy`: this line is `make new` (the extend runtime) only;
-the old Haiguang `coccl*` API is not part of this release.
+the legacy `coccl*` API is not part of this release.
 
 ### Smoke run options
 
@@ -96,7 +96,7 @@ the old Haiguang `coccl*` API is not part of this release.
 make smoke                                  # 1n4r, compression forced (needs dietgpu)
 SMOKE_CFG=build/cfg/1n4r-native.toml make smoke   # native-only smoke
 cp examples/hostfile.example hostfile && $EDITOR hostfile
-make smoke TOPO=2n8r                            # 2 nodes x 4 DCU (uses ./hostfile)
+make smoke TOPO=2n8r                            # 2 nodes x 4 HCU (uses ./hostfile)
 ```
 
 The smoke uses `build/tests/all_gather_perf` (built automatically) and prints
@@ -127,7 +127,7 @@ Key variables:
 | `COCCL_CONFIG_FILE` | TOML policy file; all ranks/nodes must see the same content |
 | `COCCL_BUFFER_BACKEND=legacy` | workspace backend; `legacy` is the default and safe choice |
 | `NCCL_NCHANNELS_PER_PEER=8` | **must be identical on every node** |
-| `HSA_FORCE_FINE_GRAIN_PCIE=1` | recommended on DCU |
+| `HSA_FORCE_FINE_GRAIN_PCIE=1` | recommended on HCU |
 
 There is **no** `COCCL_PLUGIN_PATH`. Codecs are loaded from
 `[compressor_plugins] library_path` + `lib<name>.so`; a relative `library_path`
@@ -138,10 +138,10 @@ The shipped profiles:
 
 | Config | Topology | Behavior |
 |---|---|---|
-| `1n4r-native.toml` | 1 node × 4 DCU | native only (compression does not help intra-node) |
-| `1n4r-smoke.toml` | 1 node × 4 DCU | forced compression; correctness verification |
-| `2n8r-lossless.toml` | 2 nodes × 4 DCU | fixed thresholds: AG/RS/A2A `dietgpu`, AR `p2p`; lossless |
-| `2n8r-lossless-forced.toml` | 2 nodes × 4 DCU | same algorithms, all thresholds 0; verification |
+| `1n4r-native.toml` | 1 node × 4 HCU | native only (compression does not help intra-node) |
+| `1n4r-smoke.toml` | 1 node × 4 HCU | forced compression; correctness verification |
+| `2n8r-lossless.toml` | 2 nodes × 4 HCU | fixed thresholds: AG/RS/A2A `dietgpu`, AR `p2p`; lossless |
+| `2n8r-lossless-forced.toml` | 2 nodes × 4 HCU | same algorithms, all thresholds 0; verification |
 
 The threshold gate is `bytes <= threshold_bytes -> native`, so a threshold is
 the **largest size that is still native**, not the first compressed size. Sizes
@@ -232,8 +232,9 @@ make package OUT=/opt/coccl
 /opt/coccl/check.sh /opt/coccl
 ```
 
-The bundle contains `lib/`, `plugins/`, `cfg/`, `check.sh`, `env.sh`, `LICENSE`
-and `NOTICE`; copy the same directory to every node and
+In addition to the runtime, plugins, configs, and helpers, the bundle contains
+`LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, and `licenses/tomlplusplus.txt`.
+Copy the same directory to every node and
 `source /opt/coccl/env.sh`. Extra plugin files can be added by copying them
 into `plugins/` (or pass them to `scripts/package.sh build /opt/coccl extra.so`).
 `examples/slurm-smoke.sbatch` shows a two-node Slurm template using the built
@@ -286,6 +287,9 @@ algorithms, buffers, version pin), [docs/CONFIGURATION.md](docs/CONFIGURATION.md
 
 ## License
 
-BSD-3-Clause for this repository; vendored components keep their upstream
-licenses (see [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and
-`tests/rccl-tests/LICENSE.txt`).
+BSD-3-Clause for this repository; vendored components retain their own terms.
+See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for provenance and license
+files. If redistributing a bundle with external plugins, include the applicable
+licenses and notices for those exact plugin builds. See the
+[release checklist](docs/RELEASING.md).

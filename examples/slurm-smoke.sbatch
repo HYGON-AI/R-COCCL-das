@@ -1,5 +1,5 @@
 #!/bin/bash
-# Template Slurm job: one AllGather with compression on 2 nodes x 4 DCU.
+# Template Slurm job: one AllGather with compression on 2 nodes x 4 HCU.
 # Adjust --partition/--gres for your cluster. Build first with `make new` and
 # `make tests`, then:
 #   COCCL_ROOT=/path/to/build \

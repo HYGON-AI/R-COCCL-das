@@ -23,7 +23,7 @@ export COCCL_ENABLE=${COCCL_ENABLE:-1}
 export COCCL_BUFFER_BACKEND=${COCCL_BUFFER_BACKEND:-legacy}
 export COCCL_CONFIG_FILE=${COCCL_CONFIG_FILE:-$COCCL_ROOT/cfg/2n8r-lossless.toml}
 
-# Recommended on DCU; harmless elsewhere.
+# Recommended on HCU; harmless elsewhere.
 export HSA_FORCE_FINE_GRAIN_PCIE=${HSA_FORCE_FINE_GRAIN_PCIE:-1}
 
 # NCCL_NCHANNELS_PER_PEER must be identical on every node.

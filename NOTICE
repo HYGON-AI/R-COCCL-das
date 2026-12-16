@@ -7,9 +7,9 @@ This distribution contains modified versions of the following projects.
 - Origin: NVIDIA COCCL (https://github.com/NVIDIA/coccl)
 - License: BSD-3-Clause
 - Copyright: Copyright (c) 2015-2020, NVIDIA Corporation
-- Modifications: ported the compression runtime to Hygon DCU (HIP), replaced
+- Modifications: ported the compression runtime to Hygon HCU (HIP), replaced
   the transport integration with an RCCL 2.22.3 source-level extension,
-  added the DCU buffer backends, the compressor ABI 9 plugin SDK, the
+  added the HCU buffer backends, the compressor ABI 9 plugin SDK, the
   intra/inter hierarchical pipeline, and the fallback diagnostics.
 
 ## RCCL
@@ -17,17 +17,21 @@ This distribution contains modified versions of the following projects.
 - Origin: Advanced Micro Devices, Inc. RCCL 2.22.3
 - License: BSD-3-Clause
 - Copyright: Copyright (c) 2019-2024, Advanced Micro Devices, Inc.
-- Modifications: none in this repository. The integration is delivered as a
-  patch applied by the user to the vendor RCCL source tree; patch content is
-  described in `patches/README.md`.
+- Integration changes: build wiring, collective and communicator hooks,
+  topology changes, and device code generation. The vendor RCCL tree is not
+  bundled in this source repository; the changes are delivered as a patch
+  applied to the Hygon RCCL base. See `patches/README.md`.
 
 ## Third-party components
 
+- toml++ is vendored under the MIT license and compiled into the runtime.
+  Its license is included in runtime bundles as `licenses/tomlplusplus.txt`.
+- RCCL Tests is vendored under its upstream terms for the source test suite.
+  See `tests/rccl-tests/LICENSE.txt` and `tests/rccl-tests/NOTICES.txt`.
 - Hygon DTK is a build/runtime dependency and is not redistributed here.
 - External compressor plugins (for example DietGPU) are separate works with
-  their own licenses; see the `coccl-codecs-dcu` repository.
+  their own licenses; these must be included if the plugins are redistributed.
+  See the `coccl-codecs-dcu` repository.
 
-## Statement of changes
-
-Files added by this project carry an SPDX identifier where practical, and
-derived files keep their original copyright and permission notices.
+See `THIRD_PARTY_NOTICES.md` for source references, comparison pins, and
+remaining provenance questions.

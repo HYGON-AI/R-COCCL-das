@@ -9,7 +9,8 @@
 #   <out>/cfg/*.toml           reference configs (library_path=../plugins)
 #   <out>/check.sh             deploy-time self check
 #   <out>/env.sh               environment helper
-#   <out>/LICENSE, NOTICE
+#   <out>/LICENSE, NOTICE, THIRD_PARTY_NOTICES.md, licenses/tomlplusplus.txt
+# External plugin licenses and notices must be supplied by the distributor.
 set -euo pipefail
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -30,7 +31,7 @@ CFGDIR=$BUILD/cfg
 [ -f "$LIB" ] || { echo "error: $LIB not found; run 'make new' first" >&2; exit 1; }
 [ -d "$PLUGDIR" ] || { echo "error: $PLUGDIR not found" >&2; exit 1; }
 
-mkdir -p "$OUT"/{lib,plugins,cfg}
+mkdir -p "$OUT"/{lib,plugins,cfg,licenses}
 cp -a "$BUILD/lib"/librccl.so* "$OUT/lib/"
 cp -a "$PLUGDIR"/*.so "$OUT/plugins/" 2>/dev/null || true
 for p in "${EXTRA[@]}"; do
@@ -40,7 +41,9 @@ done
 cp -a "$CFGDIR"/*.toml "$OUT/cfg/"
 cp -a "$HERE/check.sh" "$OUT/check.sh"
 cp -a "$ROOT/examples/env.sh" "$OUT/env.sh"
-cp -a "$ROOT/LICENSE" "$ROOT/NOTICE" "$OUT/"
+cp -a "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/THIRD_PARTY_NOTICES.md" "$OUT/"
+cp -a "$ROOT/src/coccl-extend/core/config/third_party/tomlplusplus/LICENSE" \
+  "$OUT/licenses/tomlplusplus.txt"
 
 echo "==> packaged $OUT"
 find "$OUT" -maxdepth 2 \( -type f -o -type l \) | sort

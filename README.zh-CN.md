@@ -1,6 +1,6 @@
-# rccl-coccl-dcu
+# R-COCCL-das
 
-**面向海光 DCU（gfx936）的 RCCL 2.22.3 无损集合通信压缩运行时。**
+**面向海光 HCU（gfx936）的 RCCL 2.22.3 无损集合通信压缩运行时。**
 [English](README.md)
 
 本仓是 COCCL 的运行时部分：给 RCCL 2.22.3 源码打补丁，把压缩运行时编译进
@@ -12,7 +12,7 @@
 要获得实际压缩效果，需要同时使用两个仓库。
 
 ```
-rccl-coccl-dcu（本仓）                         coccl-codecs-dcu
+R-COCCL-das（本仓）                         coccl-codecs-dcu
   给 RCCL 打补丁并构建 librccl.so               构建 libdietgpu.so、libsdp4bit.so
   自带 libraw.so / libp2p.so      <──────       make new 会把它们放进 build/plugins/
   按 library_path 加载 lib<name>.so
@@ -24,18 +24,17 @@ rccl-coccl-dcu（本仓）                         coccl-codecs-dcu
 
 | 组件 | 要求 |
 |---|---|
-| 硬件 | 海光 DCU，gfx936 |
+| 硬件 | 海光 HCU，gfx936 |
 | 软件栈 | DTK 26.04（`hipcc`、HIP 运行时）、CMake ≥ 3.21、C++17、GNU make |
 | RCCL 源码 | 海光 `custom-rccl` 分支 `r-coccl-2.22.3`，提交 `75036cd`（RCCL 2.22.3） |
 | 可选 | MPI（`mpicc`/`mpirun`），用于测试和冒烟运行 |
 
-基线版本与 ABI 版本记录在 [`BASE`](BASE)。先克隆一次基线源码树：
+本仓沿用历史名称 `R-COCCL-das`，发布内容是 RCCL 集成补丁与 COCCL 运行时，
+不是一份完整的 RCCL fork。
 
-```bash
-git clone http://developer.sourcefind.cn/codes/OpenDAS/custom-rccl.git \
-    -b r-coccl-2.22.3 rccl
-cd rccl && git checkout 75036cd
-```
+补丁需要 [`BASE`](BASE) 记录的海光 `custom-rccl` 基线，并非任意 RCCL 2.22.3
+源码。当前记录的公开镜像没有列出所需分支；请先向维护者获取匹配的源码，
+再将 `RCCL_SRC` 指向该目录。来源核验状态见[第三方声明](THIRD_PARTY_NOTICES.md)。
 
 ---
 
@@ -85,7 +84,7 @@ build/
 `MPI_HOME`（`mpicc`/`mpirun` 不在 `PATH` 时）；冒烟相关的 `TOPO`
 （`1n4r`/`2n8r`）、`SIZE`、`ITERS`、`HOSTFILE`、`SMOKE_CFG`。
 不要使用 `make legacy`：本版本只支持 `make new`（extend 运行时），旧的
-Haiguang `coccl*` 显式接口不包含在本发布线中。
+`coccl*` 显式接口不包含在本发布线中。
 
 ### 冒烟参数
 
@@ -93,7 +92,7 @@ Haiguang `coccl*` 显式接口不包含在本发布线中。
 make smoke                                        # 1n4r，强制压缩（需要 dietgpu）
 SMOKE_CFG=build/cfg/1n4r-native.toml make smoke   # 仅原生冒烟
 cp examples/hostfile.example hostfile && $EDITOR hostfile
-make smoke TOPO=2n8r                            # 2 节点 × 4 DCU（默认 ./hostfile）
+make smoke TOPO=2n8r                            # 2 节点 × 4 HCU（默认 ./hostfile）
 ```
 
 冒烟使用 `build/tests/all_gather_perf`（自动构建），当 RCCL 报告零越界时输出
@@ -122,7 +121,7 @@ export COCCL_CONFIG_FILE=/path/to/build/cfg/2n8r-lossless.toml
 | `COCCL_CONFIG_FILE` | TOML 策略文件；所有 rank/节点内容必须一致 |
 | `COCCL_BUFFER_BACKEND=legacy` | 工作区后端；`legacy` 为默认且安全的选择 |
 | `NCCL_NCHANNELS_PER_PEER=8` | **所有节点必须一致** |
-| `HSA_FORCE_FINE_GRAIN_PCIE=1` | DCU 上推荐设置 |
+| `HSA_FORCE_FINE_GRAIN_PCIE=1` | HCU 上推荐设置 |
 
 **没有** `COCCL_PLUGIN_PATH`。压缩器从 `[compressor_plugins]` 的 `library_path`
 下按 `lib<name>.so` 查找；相对路径按 TOML 文件所在目录解析；只有 `compressors`
@@ -132,10 +131,10 @@ export COCCL_CONFIG_FILE=/path/to/build/cfg/2n8r-lossless.toml
 
 | 配置 | 拓扑 | 行为 |
 |---|---|---|
-| `1n4r-native.toml` | 1 节点 × 4 DCU | 仅原生（节点内压缩无收益） |
-| `1n4r-smoke.toml` | 1 节点 × 4 DCU | 强制压缩，用于正确性验证 |
-| `2n8r-lossless.toml` | 2 节点 × 4 DCU | 固定门限：AG/RS/A2A 用 `dietgpu`，AR 用 `p2p`；无损 |
-| `2n8r-lossless-forced.toml` | 2 节点 × 4 DCU | 相同算法，所有门限为 0；验证用 |
+| `1n4r-native.toml` | 1 节点 × 4 HCU | 仅原生（节点内压缩无收益） |
+| `1n4r-smoke.toml` | 1 节点 × 4 HCU | 强制压缩，用于正确性验证 |
+| `2n8r-lossless.toml` | 2 节点 × 4 HCU | 固定门限：AG/RS/A2A 用 `dietgpu`，AR 用 `p2p`；无损 |
+| `2n8r-lossless-forced.toml` | 2 节点 × 4 HCU | 相同算法，所有门限为 0；验证用 |
 
 门限语义是 `bytes <= threshold_bytes -> native`，所以门限是**仍然走原生的最大
 尺寸**，不是开始压缩的最小尺寸。AG/RS/A2A 的尺寸为 `size × nRanks`，AllReduce
@@ -214,8 +213,9 @@ make package OUT=/opt/coccl
 /opt/coccl/check.sh /opt/coccl
 ```
 
-打包目录包含 `lib/`、`plugins/`、`cfg/`、`check.sh`、`env.sh`、`LICENSE`、
-`NOTICE`；把同一目录复制到每个节点并 `source /opt/coccl/env.sh`。额外插件可手动
+除运行时、插件、配置和辅助脚本外，打包目录还包含 `LICENSE`、`NOTICE`、
+`THIRD_PARTY_NOTICES.md` 和 `licenses/tomlplusplus.txt`。把同一目录复制到每个节点并
+`source /opt/coccl/env.sh`。额外插件可手动
 放入 `plugins/`（或运行 `scripts/package.sh build /opt/coccl extra.so`）。
 `examples/slurm-smoke.sbatch` 是两节点 Slurm 模板，使用构建出的
 `all_gather_perf`。
@@ -265,5 +265,7 @@ docs/           ARCHITECTURE.md、CONFIGURATION.md、compressor-abi.md
 
 ## 许可证
 
-本仓采用 BSD-3-Clause；内置的第三方文件保留其上游许可证（见 [`LICENSE`](LICENSE)、
-[`NOTICE`](NOTICE) 与 `tests/rccl-tests/LICENSE.txt`）。
+本仓采用 BSD-3-Clause；第三方组件保留各自许可证。来源与许可文件见
+[`LICENSE`](LICENSE)、[`NOTICE`](NOTICE) 和[第三方声明](THIRD_PARTY_NOTICES.md)。
+分发包含外部插件的部署包时，须随包提供该插件构建对应的许可证与声明。
+见[发布检查清单](docs/RELEASING.md)。

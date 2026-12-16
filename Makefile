@@ -1,4 +1,4 @@
-# rccl-coccl-dcu -- build and test entry point
+# R-COCCL-das -- build and test entry point
 #
 # Usage (from the repository root):
 #   export RCCL_SRC=/path/to/custom-rccl        # RCCL 2.22.3 source tree

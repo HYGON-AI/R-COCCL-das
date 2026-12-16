@@ -12,7 +12,7 @@ BUILD=${2:-${BUILD_DIR:-$ROOT/build}}
 JOBS=${3:-${JOBS:-$(nproc 2>/dev/null || echo 4)}}
 
 if [ -z "$CODECS" ] || [ ! -f "$CODECS/Makefile" ]; then
-  echo "error: CODECS_DIR=$(CODECS:-<unset>) is not a coccl-codecs-dcu checkout" >&2
+  echo "error: CODECS_DIR=${CODECS:-<unset>} is not a coccl-codecs-dcu checkout" >&2
   exit 2
 fi
 CODECS=$(cd -- "$CODECS" && pwd)
