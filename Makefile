@@ -1,4 +1,4 @@
-# rccl-coccl-dcu -- build and test entry point
+# R-COCCL-das -- build and test entry point
 #
 # Usage (from the repository root):
 #   export RCCL_SRC=/path/to/custom-rccl        # RCCL 2.22.3 source tree
@@ -7,6 +7,7 @@
 #   make new        patch + build RCCL, build codecs, stage into build/
 #   make tests      build agbit/rsdump + the 12 standard rccl-tests binaries
 #   make check      inspect build/lib, build/plugins (ldd, symbols, dlopen)
+#   make check-compliance  run local license and HCU build-output checks
 #   make smoke      run built-in AllGather smoke (default 1n4r)
 #   make package    copy build/{lib,plugins,cfg} into dist/coccl
 #   make calibrate  build the per-machine calibration tool
@@ -46,7 +47,7 @@ RECURSE = $(MAKE) --no-print-directory RCCL_SRC="$(RCCL_SRC)" \
           HIP_ARCH="$(HIP_ARCH)"
 
 .PHONY: all new prepare rccl-build stage codecs tests check smoke package \
-        calibrate calibrate-run calibrate-clean tests-clean clean help
+        calibrate calibrate-run calibrate-clean tests-clean clean help check-compliance
 
 all: new
 
@@ -86,10 +87,14 @@ tests:
 	  RCCL_INC="$(BUILD_DIR)/include" \
 	  RCCL_LIBDIR="$(BUILD_DIR)/lib" \
 	  BUILD="$(BUILD_DIR)/tests" MPI_HOME="$(MPI_HOME)" \
+	  COCCL_HCU_LOG="$(ROOT)/scripts/hcu-build-log.sh" \
 	  $(if $(strip $(HIP_ARCH)),HIP_ARCH="$(HIP_ARCH)")
 
 check:
 	@./scripts/check.sh "$(BUILD_DIR)"
+
+check-compliance:
+	@bash tests/check-compliance.sh
 
 smoke: tests
 	@COCCL_BUILD="$(BUILD_DIR)" TOPO="$(TOPO)" SIZE="$(SIZE)" ITERS="$(ITERS)" \

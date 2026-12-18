@@ -12,7 +12,7 @@
 // serves both vendors. Under RCCL, nccl.h already provides cudaError_t but not
 // cudaStream_t (library sources are hipified; plugins are not), so alias it
 // here rather than depending on the include order of the plugin headers.
-// 2.27 dropped this block for its CUDA-only tree; our DCU tree keeps it.
+// 2.27 dropped this block for its CUDA-only tree; our HCU tree keeps it.
 #if defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP) || defined(__HIP__)
 #include <hip/hip_runtime.h>
 using cudaStream_t = hipStream_t;

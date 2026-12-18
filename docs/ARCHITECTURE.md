@@ -1,6 +1,6 @@
 # Architecture
 
-COCCL adds a lossless compression path to RCCL collectives on Hygon DCU. It is
+COCCL adds a lossless compression path to RCCL collectives on Hygon HCU. It is
 a **source-level extension**: the integration patch edits RCCL entry points and
 the runtime is compiled into `librccl.so`. It is not an `LD_PRELOAD` shim.
 
@@ -25,7 +25,7 @@ the RCCL tree. Only codecs are true binary plugins (`lib*.so`, loaded with
 
 ```
 L0  custom-rccl r-coccl-2.22.3        AMD RCCL 2.22.3 + Hygon DTK patches
-L1  patches/*.patch                   entry hooks + DCU graph fixes
+L1  patches/*.patch                   entry hooks + HCU graph fixes
 L2  src/coccl-extend/                 runtime: policies, algorithms, pipeline,
                                       buffers, public compressor SDK (ABI 9)
 L3  lib<codec>.so                     external codecs, dlopen'ed at init

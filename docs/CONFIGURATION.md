@@ -174,7 +174,7 @@ RCCL variables that must match across nodes:
 |---|---|
 | `NCCL_NCHANNELS_PER_PEER` | a mismatch can stall or truncate cross-node setup |
 | `NCCL_SOCKET_IFNAME`, `NCCL_IB_HCA` | network selection; cluster-specific |
-| `HSA_FORCE_FINE_GRAIN_PCIE=1` | recommended on DCU |
+| `HSA_FORCE_FINE_GRAIN_PCIE=1` | recommended on HCU |
 
 ## Minimal forced configuration
 

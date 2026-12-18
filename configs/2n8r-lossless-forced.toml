@@ -1,4 +1,4 @@
-# COCCL verification profile: 2 nodes x 4 DCU (8 ranks, 4 per node).
+# COCCL verification profile: 2 nodes x 4 HCU (8 ranks, 4 per node).
 #
 # Same algorithms as 2n8r-lossless.toml but every threshold is 0, so every
 # call takes the compressed path. Use this only for native-vs-compressed

@@ -1,15 +1,18 @@
-# Vendored rccl-tests subset
+# Vendored RCCL Tests subset
 
-These files are taken unmodified from AMD RCCL Tests (rccl-tests):
+Public comparison reference: [ROCm/rccl-tests][upstream], `therock-7.11`,
+commit `5272cd16efeeb5012f17e5541a39af9de6aa9eae`.
 
-- `src/`: the 12 standard collective tests and their shared runtime
-  (`common.*`, `timer.*`, `rccl_compat.h`, `nccl1_compat.h`, `rccl_float8.h`,
-  `git_version.h`)
-- `verifiable/verifiable.{cu,h}`: deterministic data/verification helper used
-  by `common.cu`
-- `LICENSE.txt`, `NOTICES.txt`
+Of the 24 vendored files, 21 are byte-identical to the corresponding files at
+that commit, including `LICENSE.txt` and `NOTICES.txt`. Three files differ:
 
-Only the build integration (`tests/Makefile` in this repository) is new.
-The legacy `coccl*` benchmark sources from the development tree are not
-included: they exercise the old Haiguang/DCU API and are not part of this
-release line.
+- `src/all_gather.cu`: one blank line removed.
+- `src/common.cu`: local changes to multi-device grouping, pre-timing
+  synchronization, timing diagnostics, and bias-buffer accounting/allocation.
+- `src/sendrecv.cu`: local rank-zero fan-out instead of the upstream peer pair.
+
+The comparison pin is not proof of the original import revision or authorship
+of the inherited differences. Keep the upstream notices intact. The local
+build integration is outside this directory in `tests/Makefile`.
+
+[upstream]: https://github.com/ROCm/rccl-tests/tree/5272cd16efeeb5012f17e5541a39af9de6aa9eae

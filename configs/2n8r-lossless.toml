@@ -1,4 +1,4 @@
-# COCCL deployment profile: 2 nodes x 4 DCU (8 ranks, 4 per node).
+# COCCL deployment profile: 2 nodes x 4 HCU (8 ranks, 4 per node).
 #
 # Lossless only: AllGather / AllToAll and integer reductions are bit-identical
 # to native; float reductions differ only by fp summation order. AllReduce uses

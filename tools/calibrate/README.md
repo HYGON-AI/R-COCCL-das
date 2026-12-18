@@ -114,7 +114,7 @@ Defaults:
 |---|---|---|
 | `name` | `<nodes>n<ranks>r` | used in the profile file name; duplicates become `_1`, `_2`, … |
 | `nodes` | `1` | number of nodes |
-| `ranks_per_node` | `4` | processes per node (= DCUs per node here) |
+| `ranks_per_node` | `4` | processes per node (= HCUs per node here) |
 | `hostfile` | `""` | MPI hostfile (one node per line with `slots=`); required when `nodes > 1` with mpirun, unused for one node or `srun` |
 | `compressors` | auto-detect | codecs to compare; native is added automatically; lossy codecs must be listed |
 | `algorithms` | global value | AG/RS algorithms; each value becomes a variant |
@@ -177,7 +177,7 @@ runs at most once per process), so each configuration needs its own `mpirun`:
 3. **Computed — the rest of the ladder.** Measured time is linear in bytes
    once the bandwidth-bound regime is reached, so the analyzer fits a
    piecewise-linear model per (variant, primitive) through the measured points
-   and evaluates every size of `sizes` from it. On the 2-node × 4-rank DCU
+   and evaluates every size of `sizes` from it. On the 2-node × 4-rank HCU
    cluster the profile chosen this way kept 99.8% of the exhaustive scan's
    delivered speedup on average and 98.3% in the worst cell. This is the same
    trade the NVIDIA COCCL autotuner makes: measure the codec/cost curve on a
@@ -260,7 +260,7 @@ plus native, and measure 3 of the 7 ladder sizes in each run; extra depths,
 compressors and probes multiply that. On a noisy machine set `repeats = 2`;
 use larger `iters` for small messages. For scale, the default 2-node × 4-rank
 calibration (3 codecs, 2 depths, all four primitives) took 9m10s with the
-legacy buffer backend and 4m40s with VMM (6m55s on average) on the DCU
+legacy buffer backend and 4m40s with VMM (6m55s on average) on the HCU
 cluster. The exhaustive scan (`probe_sizes = sizes`) took 23m26s and 9m33s
 for the same two backends, 2.4× longer on average.
 

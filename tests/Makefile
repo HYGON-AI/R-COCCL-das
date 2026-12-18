@@ -74,6 +74,10 @@ LINKFLAGS := $(MPI_LIBS) -L$(RCCL_LIBDIR) -Wl,-rpath,$(RCCL_LIBDIR) \
              -Wl,--no-as-needed -lrccl -Wl,--as-needed \
              -L$(ROCM_PATH)/lib -lhsa-runtime64 -lamdhip64 -ldl -lstdc++ -lrt -pthread
 
+# The HCU entry point substitutes target progress for raw command echoes.
+# Standalone builds still use their original compiler/linker output.
+run_hip = $(if $(COCCL_HCU_LOG),@printf '==> %s %s\n' '$(1)' "$@"; bash "$(COCCL_HCU_LOG)" )$(HIPCC)
+
 COMMON_OBJS := $(OBJ_DIR)/common.o $(OBJ_DIR)/verifiable.o \
                $(OBJ_DIR)/timer.o $(OBJ_DIR)/git_version.o
 
@@ -123,15 +127,15 @@ $(GEN_VERSION):
 
 $(OBJ_DIR)/common.o: $(HIPIFY_DIR)/common.cu.cpp $(HIPIFIED_HDRS) $(GEN_VERSION)
 	@mkdir -p $(OBJ_DIR)
-	$(HIPCC) $(HIPCUFLAGS) -c -o $@ $<
+	$(call run_hip,compile) $(HIPCUFLAGS) -c -o $@ $<
 
 $(OBJ_DIR)/verifiable.o: $(HIPIFY_DIR)/verifiable.cu.cpp $(HIPIFIED_HDRS)
 	@mkdir -p $(OBJ_DIR)
-	$(HIPCC) $(HIPCUFLAGS) -c -o $@ $<
+	$(call run_hip,compile) $(HIPCUFLAGS) -c -o $@ $<
 
 $(OBJ_DIR)/timer.o: $(SRC)/timer.cc $(SRC)/timer.h
 	@mkdir -p $(OBJ_DIR)
-	$(HIPCC) $(HIPCUFLAGS) -c -o $@ $<
+	$(call run_hip,compile) $(HIPCUFLAGS) -c -o $@ $<
 
 $(OBJ_DIR)/git_version.o: $(GEN_VERSION)
 	@mkdir -p $(OBJ_DIR)
@@ -139,11 +143,11 @@ $(OBJ_DIR)/git_version.o: $(GEN_VERSION)
 
 $(OBJ_DIR)/%.o: $(HIPIFY_DIR)/%.cu.cpp $(HIPIFIED_HDRS) $(GEN_VERSION)
 	@mkdir -p $(OBJ_DIR)
-	$(HIPCC) $(HIPCUFLAGS) -c -o $@ $<
+	$(call run_hip,compile) $(HIPCUFLAGS) -c -o $@ $<
 
 $(BUILD)/%_perf: $(OBJ_DIR)/%.o $(COMMON_OBJS)
 	@mkdir -p $(BUILD)
-	$(HIPCC) -o $@ $^ $(LINKFLAGS)
+	$(call run_hip,link) -o $@ $^ $(LINKFLAGS)
 
 clean:
 	rm -rf $(BUILD)

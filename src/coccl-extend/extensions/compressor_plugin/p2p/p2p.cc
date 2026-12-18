@@ -5,7 +5,7 @@
 // Framed capability. COCCL's pipeline then replaces the unframed
 // ncclAllGather/ncclAllToAll stage with the per-peer frame exchange
 // (metadata all-gather followed by grouped ncclSend/ncclRecv), which on a
-// 4-DCU HSL mesh uses all three peer links instead of one ring successor.
+// 4-HCU HSL mesh uses all three peer links instead of one ring successor.
 //
 // The payload layout is identical to the input: every frame is exactly
 // frameStrideBytes long and is announced with payloadBytes == frameStrideBytes

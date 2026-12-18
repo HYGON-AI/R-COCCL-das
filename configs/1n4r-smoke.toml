@@ -1,4 +1,4 @@
-# COCCL verification profile: 1 node x 4 DCU, forced compression.
+# COCCL verification profile: 1 node x 4 HCU, forced compression.
 #
 # Every collective uses the flat/oneshot algorithm (single node -> the intra
 # scope applies) with dietgpu and threshold 0, so every call is compressed.

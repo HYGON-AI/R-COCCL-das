@@ -21,9 +21,10 @@ if [ ! -d "$RCCL/src/coccl-extend" ]; then
   exit 1
 fi
 
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$RCCL"
 echo "==> make -j$JOBS new (in $RCCL)"
-make -j"$JOBS" new
+bash "$HERE/hcu-build-log.sh" make -j"$JOBS" new
 
 echo "==> artifacts"
 ls -l build-extend/librccl.so.1.0 build-extend/coccl_plugins/*.so 2>/dev/null || true
