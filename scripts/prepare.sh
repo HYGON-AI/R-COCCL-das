@@ -15,6 +15,8 @@ HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(dirname "$HERE")
 PATCH="$ROOT/patches/rccl-2.22.3-coccl-hooks.patch"
 BASE_FILE="$ROOT/BASE"
+legacy_comment='  # DCUs) even though GPU_TARGETS is a single arch.  Keep the cached value in'
+current_comment='  # GPU architectures) even though GPU_TARGETS is a single arch. Keep the cached value in'
 
 usage() {
   echo "usage: $0 /path/to/rccl-2.22.3" >&2
@@ -63,6 +65,11 @@ elif (cd "$RCCL" && patch -p1 --forward --dry-run < "$PATCH" >/dev/null 2>&1); t
   (cd "$RCCL" && patch -p1 --forward < "$PATCH")
 elif git -C "$RCCL" apply --reverse --check "$PATCH" 2>/dev/null; then
   echo "==> integration patch already applied to $RCCL"
+# Recognize the previous patch before editing only its superseded comment.
+elif sed "s|^+$current_comment$|+$legacy_comment|" "$PATCH" |
+    git -C "$RCCL" apply --reverse --check - 2>/dev/null; then
+  sed -i "s|^$legacy_comment$|$current_comment|" "$RCCL/CMakeLists.txt"
+  echo "==> updated integration patch comment in $RCCL"
 elif (cd "$RCCL" && patch -p1 --reverse --dry-run < "$PATCH" >/dev/null 2>&1); then
   echo "==> integration patch already applied to $RCCL"
 else

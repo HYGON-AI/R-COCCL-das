@@ -285,10 +285,18 @@ algorithms, buffers, version pin), [docs/CONFIGURATION.md](docs/CONFIGURATION.md
 [patches/README.md](patches/README.md), and the companion repository
 `coccl-codecs-dcu`.
 
-## License
+## Upstream and license
 
-BSD-3-Clause for this repository; vendored components retain their own terms.
-See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and
+The COCCL audit comparison uses `https://github.com/hpdps-group/coccl.git`,
+branch `coccl_dcu`, commit `03ba23d499f2da29382823b2678091751b9c1437`
+(BSD-3-Clause). This is the comparison baseline, not a confirmed source
+revision for the imported runtime snapshot (`127181b` in [BASE](BASE)) or
+for the separate RCCL patch base.
+
+Modified by Hygon Information Technology Co., Ltd. See [`NOTICE`](NOTICE)
+for the recorded original contribution. BSD-3-Clause applies to this repository;
+vendored components retain their own terms. See [`LICENSE`](LICENSE), the
+unchanged [upstream `LICENSE.txt`](LICENSE.txt), and
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for provenance and license
 files. If redistributing a bundle with external plugins, include the applicable
 licenses and notices for those exact plugin builds. See the

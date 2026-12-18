@@ -9,7 +9,7 @@
 #   <out>/cfg/*.toml           reference configs (library_path=../plugins)
 #   <out>/check.sh             deploy-time self check
 #   <out>/env.sh               environment helper
-#   <out>/LICENSE, NOTICE, THIRD_PARTY_NOTICES.md, licenses/tomlplusplus.txt
+#   <out>/LICENSE, LICENSE.txt, NOTICE, THIRD_PARTY_NOTICES.md, licenses/tomlplusplus.txt
 # External plugin licenses and notices must be supplied by the distributor.
 set -euo pipefail
 
@@ -41,7 +41,7 @@ done
 cp -a "$CFGDIR"/*.toml "$OUT/cfg/"
 cp -a "$HERE/check.sh" "$OUT/check.sh"
 cp -a "$ROOT/examples/env.sh" "$OUT/env.sh"
-cp -a "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/THIRD_PARTY_NOTICES.md" "$OUT/"
+cp -a "$ROOT/LICENSE" "$ROOT/LICENSE.txt" "$ROOT/NOTICE" "$ROOT/THIRD_PARTY_NOTICES.md" "$OUT/"
 cp -a "$ROOT/src/coccl-extend/core/config/third_party/tomlplusplus/LICENSE" \
   "$OUT/licenses/tomlplusplus.txt"
 

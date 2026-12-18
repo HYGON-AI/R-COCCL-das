@@ -263,9 +263,15 @@ docs/           ARCHITECTURE.md、CONFIGURATION.md、compressor-abi.md
 环境变量）、[docs/compressor-abi.md](docs/compressor-abi.md)（插件契约）、
 [patches/README.md](patches/README.md)，以及配套仓库 `coccl-codecs-dcu`。
 
-## 许可证
+## 上游与许可证
 
+COCCL 合规对照使用上游 `https://github.com/hpdps-group/coccl.git` 的
+`coccl_dcu` 分支，提交 `03ba23d499f2da29382823b2678091751b9c1437`
+（BSD-3-Clause）。这是审计对照基线，不代表已确认运行时导入版本
+（[BASE](BASE) 记载的 `127181b`），也不是独立的 RCCL 补丁基线。
+
+Modified by Hygon Information Technology Co., Ltd. 原创贡献见 [`NOTICE`](NOTICE)。
 本仓采用 BSD-3-Clause；第三方组件保留各自许可证。来源与许可文件见
-[`LICENSE`](LICENSE)、[`NOTICE`](NOTICE) 和[第三方声明](THIRD_PARTY_NOTICES.md)。
+[`LICENSE`](LICENSE)、[原始上游 `LICENSE.txt`](LICENSE.txt) 和[第三方声明](THIRD_PARTY_NOTICES.md)。
 分发包含外部插件的部署包时，须随包提供该插件构建对应的许可证与声明。
 见[发布检查清单](docs/RELEASING.md)。

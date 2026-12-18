@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 82113af..89e2e09 100644
+index 82113af..e92496b 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -15,13 +15,14 @@ endif()
@@ -42,7 +42,7 @@ index 82113af..89e2e09 100644
  set(COMPILING_TARGETS "${SUPPORTED_GPUS}" CACHE STRING "GPU targets to compile for.")
 +if(NOT COMPILING_TARGETS STREQUAL SUPPORTED_GPUS)
 +  # Reused build trees can still carry the DTK hip-config default list (five
-+  # DCUs) even though GPU_TARGETS is a single arch.  Keep the cached value in
++  # GPU architectures) even though GPU_TARGETS is a single arch. Keep the cached value in
 +  # sync; it only feeds static-link flags and feature gating, never the
 +  # per-file --offload-arch.
 +  set(COMPILING_TARGETS "${SUPPORTED_GPUS}" CACHE STRING "GPU targets to compile for." FORCE)

@@ -20,11 +20,14 @@ The paths below refer to the source tree unless marked as bundle paths.
   full base SHA and the applicable vendor license/notices from an authorized
   checkout. Do not substitute AMD RCCL's version tag for this pin.
 - **COCCL runtime** (`src/coccl-extend/`): [NOTICE](NOTICE) preserves the
-  historical NVIDIA COCCL attribution and BSD-3-Clause notice. Its recorded
-  origin URL could not be verified, and [BASE](BASE) records only the short
-  snapshot ID `127181b`. Confirm the canonical origin, full source revision,
-  license and file-level ownership before approving redistribution. The
-  historical attribution is not a substitute for that evidence.
+  historical NVIDIA COCCL attribution and records the reviewed Hygon
+  contribution. The audit comparison is `https://github.com/hpdps-group/coccl.git`,
+  branch `coccl_dcu`, commit `03ba23d499f2da29382823b2678091751b9c1437`.
+  Its original BSD-3-Clause text is preserved as [LICENSE.txt](LICENSE.txt)
+  and is included in runtime bundles. This commit has not been established as
+  the origin of the imported snapshot `127181b` recorded in [BASE](BASE).
+  Confirm the full import revision, applicable licenses, and remaining
+  file-level ownership before approving redistribution.
 
 Hygon DTK and the optional `coccl-codecs-dcu` source are not vendored here.
 `make package` can include already-staged or separately supplied plugin
