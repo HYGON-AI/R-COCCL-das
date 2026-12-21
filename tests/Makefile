@@ -74,8 +74,7 @@ LINKFLAGS := $(MPI_LIBS) -L$(RCCL_LIBDIR) -Wl,-rpath,$(RCCL_LIBDIR) \
              -Wl,--no-as-needed -lrccl -Wl,--as-needed \
              -L$(ROCM_PATH)/lib -lhsa-runtime64 -lamdhip64 -ldl -lstdc++ -lrt -pthread
 
-# The HCU entry point substitutes target progress for raw command echoes.
-# Standalone builds still use their original compiler/linker output.
+# The root HCU entry point substitutes target progress for raw compile commands.
 run_hip = $(if $(COCCL_HCU_LOG),@printf '==> %s %s\n' '$(1)' "$@"; bash "$(COCCL_HCU_LOG)" )$(HIPCC)
 
 COMMON_OBJS := $(OBJ_DIR)/common.o $(OBJ_DIR)/verifiable.o \
@@ -147,7 +146,8 @@ $(OBJ_DIR)/%.o: $(HIPIFY_DIR)/%.cu.cpp $(HIPIFIED_HDRS) $(GEN_VERSION)
 
 $(BUILD)/%_perf: $(OBJ_DIR)/%.o $(COMMON_OBJS)
 	@mkdir -p $(BUILD)
-	$(call run_hip,link) -o $@ $^ $(LINKFLAGS)
+	@printf '==> link %s\n' "$@"
+	@bash "$(ROOT)/scripts/hcu-build-log.sh" $(HIPCC) -o $@ $^ $(LINKFLAGS)
 
 clean:
 	rm -rf $(BUILD)
