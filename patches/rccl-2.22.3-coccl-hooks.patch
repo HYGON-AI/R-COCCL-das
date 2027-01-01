@@ -1,11 +1,11 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 82113af..e92496b 100644
+index 1e14d9a..612e797 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -15,13 +15,14 @@ endif()
  # RCCL project
  #==================================================================================================
- project(rccl CXX)
+ project(rccl LANGUAGES C CXX)
 +add_compile_options(-w)
  
  # Build options
@@ -18,25 +18,7 @@ index 82113af..e92496b 100644
  option(BUILD_SHARED_LIBS                       "Build as shared library"                       ON)
  option(BUILD_TESTS                             "Build unit test programs"                      OFF)
  option(COLLTRACE                               "Collective Trace Option"                       ON)
-@@ -33,15 +34,12 @@ option(ROCTX                                   "Enable ROCTX"
- option(PROFILE                                 "Enable profiling"                              OFF)
- option(TIMETRACE                               "Enable time-trace during compilation"          OFF)
- option(TRACE                                   "Enable additional tracing"                     OFF)
--option(SUPPORT_XHCL_TOPO                       "Support Detect Hyswitch"                       ON)
--option(SUPPORT_PCIE_CHANNEL                    "Support PCIE CHANNEL"                          ON)
-+option(SUPPORT_XHCL_TOPO                       "Support Detect Hyswitch"                       OFF)
-+option(SUPPORT_PCIE_CHANNEL                    "Support PCIE CHANNEL"                          OFF)
- 
- # Default GPU architectures to build
- #==================================================================================================
- set(DEFAULT_GPUS
--      gfx906
--      gfx926
--      gfx928
-       gfx936)
- 
- # Load CMake modules
-@@ -92,6 +90,13 @@ else()
+@@ -95,6 +96,13 @@ else()
  endif()
  
  set(COMPILING_TARGETS "${SUPPORTED_GPUS}" CACHE STRING "GPU targets to compile for.")
@@ -50,7 +32,7 @@ index 82113af..e92496b 100644
  message(STATUS "Compiling for ${COMPILING_TARGETS}")
  
  ## NOTE: Reload rocm-cmake in order to update COMPILING_TARGETS
-@@ -301,7 +306,7 @@ if (HAVE_KERNARG_PRELOAD)
+@@ -307,7 +315,7 @@ if (HAVE_KERNARG_PRELOAD)
    message(STATUS "Kernarg preloading to SGPR enabled")
  endif()
  
@@ -59,7 +41,7 @@ index 82113af..e92496b 100644
  if (HAVE_PARALLEL_JOBS)
    message(STATUS "Parallel jobs enabled")
  endif()
-@@ -592,6 +597,104 @@ set(SRC_FILES
+@@ -598,6 +606,112 @@ set(SRC_FILES
    src/transport/shm.cc
  )
  
@@ -94,6 +76,14 @@ index 82113af..e92496b 100644
 +    ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend/extensions/primitives/*.cc
 +    ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend/extensions/primitives/*.h
 +    ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend/include/*.h)
++  # M2.2 plan compiler: list explicitly so it is present even in an existing
++  # build tree whose cached glob predates the file; REMOVE_DUPLICATES below
++  # keeps this and the glob result to one object rule.
++  list(APPEND COCCL_EXTEND_SOURCES
++    src/coccl-extend/core/pipeline/coccl_plan.cc
++    src/coccl-extend/core/pipeline/coccl_plan.h
++    src/coccl-extend/core/runtime/coccl_probe_api.cc
++    src/coccl-extend/core/runtime/coccl_probe_api.h)
 +  list(REMOVE_DUPLICATES COCCL_EXTEND_SOURCES)
 +  list(APPEND SRC_FILES ${COCCL_EXTEND_SOURCES})
 +elseif(COCCL_IMPL STREQUAL "legacy")
@@ -164,9 +154,9 @@ index 82113af..e92496b 100644
  if (ENABLE_MSCCL_KERNEL)
    set(MSCCL_KERNEL_SOURCES
      src/device/msccl_kernel_impl.h
-@@ -642,6 +745,47 @@ foreach(SRC_FILE ${SRC_FILES})
-   )
- endforeach()
+@@ -662,6 +776,47 @@ endforeach()
+ 
+ set_source_files_properties(${HIPIFY_DIR}/src/misc/api_trace.c PROPERTIES LANGUAGE C)
  
 +# The COCCL increment uses C++17 (toml++ and if constexpr). Apply it only to
 +# those translation units so the rest of RCCL keeps building as C++14 and we
@@ -212,7 +202,7 @@ index 82113af..e92496b 100644
  # Generate device/host tables and all the collective functions that are going to be in librccl.so
  #==================================================================================================
  find_package(Python3 COMPONENTS Interpreter REQUIRED)
-@@ -652,6 +796,13 @@ endif()
+@@ -672,6 +827,13 @@ endif()
  set(GEN_DIR "${HIPIFY_DIR}/gensrc")
  
  # Execute the python script to generate required files
@@ -226,7 +216,7 @@ index 82113af..e92496b 100644
  execute_process(
      COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/src/device/generate.py ${GEN_DIR} ${IFC_ENABLED} ${COLLTRACE} ${ENABLE_MSCCL_KERNEL} ${BUILD_LOCAL_GPU_TARGET_ONLY} ${ONLY_FUNCS}
      WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-@@ -673,7 +824,12 @@ endforeach()
+@@ -693,7 +855,12 @@ endforeach()
  
  # Create an initial git_version.cpp file (that will be updated with latest git version)
  #==================================================================================================
@@ -240,7 +230,7 @@ index 82113af..e92496b 100644
  list(APPEND HIP_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/git_version.cpp)
  
  # Create a custom target that updates git_version.cpp and executes whenever rccl is built
-@@ -697,6 +853,16 @@ target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src)                    #
+@@ -717,6 +884,16 @@ target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src)                    #
  target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src/include)
  target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src/device)
  target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src/device/network/unpack)
@@ -257,7 +247,7 @@ index 82113af..e92496b 100644
  target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/gensrc)
  target_include_directories(rccl PRIVATE ${HSA_INCLUDE_PATH})
  target_include_directories(rccl PRIVATE ${ROCM_SMI_INCLUDE_DIR})
-@@ -704,6 +870,14 @@ if(DEMANGLE_DIR)
+@@ -724,6 +901,14 @@ if(DEMANGLE_DIR)
    target_include_directories(rccl PRIVATE ${DEMANGLE_DIR})
  endif()
  
@@ -272,7 +262,7 @@ index 82113af..e92496b 100644
  ## Set RCCL compile definitions
  if(COLLTRACE)
    target_compile_definitions(rccl PRIVATE ENABLE_COLLTRACE)
-@@ -726,6 +900,7 @@ endif()
+@@ -746,6 +931,7 @@ endif()
  if(PROFILE)
    target_compile_definitions(rccl PRIVATE ENABLE_PROFILING)
  endif()
@@ -280,7 +270,7 @@ index 82113af..e92496b 100644
  if(ROCTX_ENABLE)
    target_compile_definitions(rccl PRIVATE ROCTX_ENABLE)
  else()
-@@ -781,7 +956,7 @@ endif()
+@@ -800,7 +986,7 @@ endif()
  
  ## Set RCCL compile options
  if (HAVE_PARALLEL_JOBS)
@@ -289,7 +279,7 @@ index 82113af..e92496b 100644
  endif()
  target_compile_options(rccl PRIVATE -Wno-return-type)
  target_compile_options(rccl PRIVATE -Werror=uninitialized -Werror=sometimes-uninitialized)
-@@ -848,6 +1023,176 @@ if(ENABLE_MSCCLPP)
+@@ -867,6 +1053,176 @@ if(ENABLE_MSCCLPP)
    target_link_libraries(rccl PRIVATE mscclpp_nccl)
  endif()
  
@@ -466,7 +456,7 @@ index 82113af..e92496b 100644
  ## Set RCCL link options
  ## Find out available memory
  execute_process(
-@@ -867,11 +1212,17 @@ else()
+@@ -886,11 +1242,17 @@ else()
      math(EXPR memory_in_gb "${memory_max_string} / 1024")
    endif()
  endif()
@@ -488,7 +478,7 @@ index 82113af..e92496b 100644
    endif()
    message(STATUS "Use ${num_linker_jobs} jobs for linking")
    target_link_options(rccl PRIVATE -parallel-jobs=${num_linker_jobs})       # Use multiple threads to link
-@@ -947,6 +1298,8 @@ file(COPY tools/msccl-unit-test-algorithms DESTINATION ${PROJECT_BINARY_DIR})
+@@ -966,6 +1328,8 @@ file(COPY tools/msccl-unit-test-algorithms DESTINATION ${PROJECT_BINARY_DIR})
  rocm_install(DIRECTORY ${PROJECT_BINARY_DIR}/msccl-algorithms DESTINATION ${CMAKE_INSTALL_DATADIR}/rccl)
  rocm_install(DIRECTORY ${PROJECT_BINARY_DIR}/msccl-unit-test-algorithms DESTINATION ${CMAKE_INSTALL_DATADIR}/rccl)
  
@@ -498,30 +488,12 @@ index 82113af..e92496b 100644
  set (BUILT_IN_XML_SOURCE_DIR "${PROJECT_BINARY_DIR}/built-in-topo")
  set (BUILT_IN_XML_MAPPING_FILE "${BUILT_IN_XML_SOURCE_DIR}/topo_mapping_default.xml")
 diff --git a/Makefile b/Makefile
-index caed3d4..0357172 100644
+index caed3d4..ba10b1d 100644
 --- a/Makefile
 +++ b/Makefile
-@@ -1,31 +1,189 @@
-+# ============================================================================
-+# RCCL + COCCL build dispatcher
+@@ -3,29 +3,198 @@
  #
--# Copyright (c) 2015-2019, NVIDIA CORPORATION. All rights reserved.
-+# Three COCCL implementations share one CMake build; pick the one to build:
- #
--# See LICENSE.txt for license information
-+#   make              same as `make new`
-+#   make new          COCCL v8 runtime (src/coccl-extend) + v8 compressor
-+#                     plugins -> build-extend/, plugins in coccl_plugins/
-+#   make legacy       old Haiguang/DCU COCCL port (src/misc/coccl and the
-+#                     old-ABI sdp4bit_dcu plugin) -> build-legacy/
-+#   make off          plain RCCL, both COCCL layers compiled out -> build-plain/
-+#   make plugin       rebuild only the COCCL plugins of MODE (default new)
-+#   make p2p          build only build-extend/coccl_plugins/libp2p.so
-+#   make raw          build only build-extend/coccl_plugins/libraw.so
-+#   make rccl         rebuild only librccl (skip the sdp4bit plugin)
-+#   make dietgpu      build the dietgpu plugin against this build tree
-+#   make install      build and install the mode selected by MODE
-+#   make clean        remove build-extend/ build-legacy/ build-plain/
+ # See LICENSE.txt for license information
  #
 -.PHONY : all clean
 -
@@ -549,6 +521,25 @@ index caed3d4..0357172 100644
 -
 -pkg.debian.prep: lic
 -pkg.txz.prep: lic
++# ============================================================================
++# RCCL + COCCL build dispatcher
++#
++# Three COCCL implementations share one CMake build; pick the one to build:
++#
++#   make              same as `make new`
++#   make new          COCCL v8 runtime (src/coccl-extend) + v8 compressor
++#                     plugins -> build-extend/, plugins in coccl_plugins/
++#   make legacy       old Hygon/HCU COCCL port (src/misc/coccl and the
++#                     legacy compressor plugin) -> build-legacy/
++#   make off          plain RCCL, both COCCL layers compiled out -> build-plain/
++#   make plugin       rebuild only the COCCL plugins of MODE (default new)
++#   make p2p          build only build-extend/coccl_plugins/libp2p.so
++#   make raw          build only build-extend/coccl_plugins/libraw.so
++#   make rccl         rebuild only librccl (skip the sdp4bit plugin)
++#   make dietgpu      build the dietgpu plugin against this build tree
++#   make install      build and install the mode selected by MODE
++#   make clean        remove build-extend/ build-legacy/ build-plain/
++#
 +# Variables (all can also be given as environment variables):
 +#   MODE=new|legacy|off       implementation used by plugin/install (new)
 +#   JOBS=<n>                  parallel compile jobs (default: nproc)
@@ -606,6 +597,11 @@ index caed3d4..0357172 100644
 +  endif
 +endif
 +
++# Default librccl to the single detected local GPU arch unless GPU_TARGETS or
++# ARCH was explicitly provided (prevents DTK env AMDGPU_TARGETS from expanding
++# into a 5-arch build).
++EFFECTIVE_GPU_TARGETS := $(if $(GPU_TARGETS),$(GPU_TARGETS),$(COCCL_PLUGIN_ARCH))
++
 +# mode -> (build directory, COCCL_IMPL)
 +ifeq ($(MODE),new)
 +  MODE_DIR  := build-extend
@@ -629,13 +625,14 @@ index caed3d4..0357172 100644
 +  -G "$(CMAKE_GENERATOR)" \
 +  -DCMAKE_BUILD_TYPE=Release \
 +  -DCMAKE_CXX_COMPILER=$(DTK)/bin/hipcc \
-+  -DCMAKE_C_COMPILER=$(DTK)/bin/amdclang \
++  -DCMAKE_C_COMPILER=$(DTK)/bin/hipcc \
 +  -DCMAKE_PREFIX_PATH=$(DTK) \
 +  -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/toolchain-linux.cmake \
 +  -DBUILD_LOCAL_GPU_TARGET_ONLY=ON \
 +  -DCOCCL_IMPL=$(MODE_IMPL) \
 +  -DCOCCL_PLUGIN_ARCH=$(COCCL_PLUGIN_ARCH) \
-+  $(if $(GPU_TARGETS),-DGPU_TARGETS=$(GPU_TARGETS)) \
++  -DGPU_TARGETS=$(EFFECTIVE_GPU_TARGETS) \
++  -DAMDGPU_TARGETS=$(EFFECTIVE_GPU_TARGETS) \
 +  $(if $(COCCL_LINK_JOBS),-DCOCCL_LINK_JOBS=$(COCCL_LINK_JOBS)) \
 +  $(if $(LAUNCHER),-DCMAKE_CXX_COMPILER_LAUNCHER=$(LAUNCHER)) \
 +  -DCMAKE_INSTALL_PREFIX=$(abspath $(BUILD_DIR))/rccl-install \
@@ -665,7 +662,7 @@ index caed3d4..0357172 100644
 +	    ! printf '%s\n' '$(CMAKE_FLAGS)' | \
 +	      cmp -s - $(CMAKE_ARGS_STAMP) 2>/dev/null; then \
 +	  echo "=== configuring $(BUILD_DIR)"; \
-+	  $(CMAKE) -S . -B $(BUILD_DIR) $(CMAKE_FLAGS) && \
++	  env -u AMDGPU_TARGETS -u GPU_TARGETS $(CMAKE) -S . -B $(BUILD_DIR) $(CMAKE_FLAGS) && \
 +	    printf '%s\n' '$(CMAKE_FLAGS)' > $(CMAKE_ARGS_STAMP); \
 +	fi
 +
@@ -1149,8 +1146,31 @@ index c03abaf..b50cd49 100755
 +print("-- Generated %d files (%d changed)" %
 +      (len(_written_outputs), _changed_outputs))
 \ No newline at end of file
+diff --git a/src/enqueue.cc b/src/enqueue.cc
+index 6d3d5e1..1797e16 100644
+--- a/src/enqueue.cc
++++ b/src/enqueue.cc
+@@ -1832,7 +1832,7 @@ static ncclResult_t topoGetAlgoInfo(
+         userTuneInput = 1;
+     }
+     info->nMaxChannels = nc;
+-    if (!userTuneInput) {
++    if (!userTuneInput && info->UserAlgo == nullptr) {
+       // always respect user settings
+       if (nBytes <= 2200008) {
+         info->protocol = NCCL_PROTO_LL;
+@@ -1843,7 +1843,8 @@ static ncclResult_t topoGetAlgoInfo(
+         info->algorithm = NCCL_ALGO_RING;
+       }
+     }
+-  } else if (info->func == ncclFuncAllReduce && comm->topo->treeDefined == 1) {
++  } else if (info->func == ncclFuncAllReduce && comm->topo->treeDefined == 1 &&
++             info->UserAlgo == nullptr) {
+     info->algorithm = NCCL_ALGO_TREE;
+     info->nMaxChannels = nc;
+   } else {
 diff --git a/src/graph/search.cc b/src/graph/search.cc
-index a88adf3..c3ffae4 100644
+index 74fab60..103dd37 100644
 --- a/src/graph/search.cc
 +++ b/src/graph/search.cc
 @@ -787,7 +787,9 @@ ncclResult_t ncclTopoSearchRec(struct ncclTopoSystem* system, struct ncclTopoGra
@@ -1159,21 +1179,21 @@ index a88adf3..c3ffae4 100644
        NCCLCHECK(ncclTopoReplayGetGpu(system, graph, -1, &g));
 -      NCCLCHECK(ncclTopoSearchTryGpu(system, graph, saveGraph, 0, backToNet, backToFirstRank, FORCED_ORDER_REPLAY, time, -1, -1, g));
 +      // Do not force the previous channel's order: replaying it verbatim yields duplicate
-+      // ring paths on single-node XGMI systems (vendor fix 673861a, bug 85392).
++      // ring paths on single-node HSL systems (vendor fix 673861a, bug 85392).
 +      NCCLCHECK(ncclTopoSearchTryGpu(system, graph, saveGraph, 0, backToNet, backToFirstRank, 0, time, -1, -1, g));
      }
      if (graph->sameChannels == 0 || graph->nChannels == 0) {
        // Finally, try all other possibilities unless we are forced to use the same channels
 diff --git a/src/graph/topo.cc b/src/graph/topo.cc
-index 224f106..7390d37 100644
+index 7997135..9b28d12 100644
 --- a/src/graph/topo.cc
 +++ b/src/graph/topo.cc
-@@ -415,7 +415,7 @@ ncclResult_t ncclTopoAddGpu(struct ncclXmlNode* xmlGpu, struct ncclTopoSystem* s
+@@ -419,7 +419,7 @@ ncclResult_t ncclTopoAddGpu(struct ncclXmlNode* xmlGpu, struct ncclTopoSystem* s
    return ncclSuccess;
  }
  
--struct kvDict kvDictPciClass[] = { { "0x060400", PCI }, { "0x068000", NVS }, { "0x068001", CPU }, { "0x03", GPU }, { "0x02", NIC }, { "0x120000", GPU }, { NULL, PCI /* Default fallback value */ } };
-+struct kvDict kvDictPciClass[] = { { "0x060400", PCI }, { "0x068000", NVS }, { "0x068001", CPU }, { "0x03", GPU }, { "0x02", NIC }, { "0x120000", GPU }, { "0x0b4000", GPU }, { NULL, PCI /* Default fallback value */ } };
+-struct kvDict kvDictPciClass[] = { { "0x060400", PCI }, { "0x068000", NVS }, { "0x068001", CPU }, { "0x03", GPU }, { "0x0b", GPU }, { "0x02", NIC }, { "0x120000", GPU }, { NULL, PCI /* Default fallback value */ } };
++struct kvDict kvDictPciClass[] = { { "0x060400", PCI }, { "0x068000", NVS }, { "0x068001", CPU }, { "0x03", GPU }, { "0x0b", GPU }, { "0x02", NIC }, { "0x120000", GPU }, { "0x0b4000", GPU }, { NULL, PCI /* Default fallback value */ } };
  struct kvDict kvDictPciGen[] = {
    { "2.5 GT/s", 15 }, { "5 GT/s", 30 }, { "8 GT/s", 60 }, { "16 GT/s", 120 }, { "32 GT/s", 240 }, /* Kernel 5.6 and earlier */
    { "2.5 GT/s PCIe", 15 }, { "5.0 GT/s PCIe", 30 }, { "8.0 GT/s PCIe", 60 }, { "16.0 GT/s PCIe", 120 }, { "32.0 GT/s PCIe", 240 }, { "64.0 GT/s PCIe", 480 },
@@ -1262,7 +1282,7 @@ index 336c6cd..360b360 100644
  } ncclDebugLogSubSys;
  
 diff --git a/src/init.cc b/src/init.cc
-index b6a2141..be3cb12 100644
+index e4aeda7..a16bd5b 100644
 --- a/src/init.cc
 +++ b/src/init.cc
 @@ -38,6 +38,11 @@
@@ -1277,7 +1297,7 @@ index b6a2141..be3cb12 100644
  
  // [RCCL]
  #include "git_version.h"
-@@ -1907,6 +1912,7 @@ static ncclResult_t ncclCommInitRankFunc(struct ncclAsyncJob* job_) {
+@@ -1985,6 +1990,7 @@ static ncclResult_t ncclCommInitRankFunc(struct ncclAsyncJob* job_) {
    int cudaDev = job->cudaDev;
    int* parentRanks = NULL;
    int cudaArch;
@@ -1285,7 +1305,7 @@ index b6a2141..be3cb12 100644
    uint64_t timers[TIMERS_INIT_COUNT];
    int64_t stackSize;
    hipDeviceProp_t devProp;
-@@ -2027,6 +2033,14 @@ static ncclResult_t ncclCommInitRankFunc(struct ncclAsyncJob* job_) {
+@@ -2105,6 +2111,14 @@ static ncclResult_t ncclCommInitRankFunc(struct ncclAsyncJob* job_) {
      NCCLCHECK(comm->tuner->init(comm->nRanks, comm->nNodes, ncclDebugLog, &comm->tunerContext));
    }
  
@@ -1300,7 +1320,7 @@ index b6a2141..be3cb12 100644
    // update communicator state
    comm->initState = ncclSuccess;
    timers[TIMER_INIT_TOTAL] = clockNano() - timers[TIMER_INIT_TOTAL];
-@@ -2630,6 +2644,13 @@ ncclResult_t ncclCommDestroy_impl(ncclComm_t comm) {
+@@ -2708,6 +2722,13 @@ ncclResult_t ncclCommDestroy_impl(ncclComm_t comm) {
    comm->destroyFlag = 1;
    /* init thread must be joined before we destroy the comm. */
    NCCLCHECK(ncclCommEnsureReady(comm));
@@ -1314,7 +1334,7 @@ index b6a2141..be3cb12 100644
    NCCLCHECKGOTO(ncclCalloc(&job, 1), res, fail);
    job->comm = comm;
    NCCLCHECKGOTO(ncclAsyncLaunch(&job->base, commReclaim, NULL, free, comm), res, fail);
-@@ -2779,6 +2800,15 @@ ncclResult_t ncclCommGetAsyncError_impl(ncclComm_t comm, ncclResult_t *asyncErro
+@@ -2857,6 +2878,15 @@ ncclResult_t ncclCommGetAsyncError_impl(ncclComm_t comm, ncclResult_t *asyncErro
  
    *asyncError = __atomic_load_n(&comm->asyncResult, __ATOMIC_ACQUIRE);
    if (*asyncError == ncclSuccess && comm->proxyState) *asyncError = __atomic_load_n(&comm->proxyState->asyncResult, __ATOMIC_ACQUIRE);
@@ -1331,7 +1351,7 @@ index b6a2141..be3cb12 100644
  }
  
 diff --git a/src/nccl.h.in b/src/nccl.h.in
-index cb90aef..b3ae77f 100644
+index 8164928..6690ebb 100644
 --- a/src/nccl.h.in
 +++ b/src/nccl.h.in
 @@ -12,6 +12,10 @@
@@ -1643,10 +1663,3 @@ index cb90aef..b3ae77f 100644
  /*! @brief      All-To-Allv
      @details    Device (i) sends sendcounts[j] of data from offset sdispls[j]
                  to device (j). At the same time, device (i) receives recvcounts[j] of data
-@@ -1180,4 +1433,4 @@ ncclResult_t pncclGroupSimulateEnd(ncclSimInfo_t* simInfo);
- } // end extern "C"
- #endif
- 
--#endif // end include guard
-\ No newline at end of file
-+#endif // end include guard

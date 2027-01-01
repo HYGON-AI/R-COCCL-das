@@ -32,6 +32,7 @@ calibrate-results/
 configs/calibrated-*.toml
 tools/calibrate/calibrate
 tools/calibrate/sweep.toml
+tools/probe/coccl_probe
 
 # Local cluster hostfile
 hostfile

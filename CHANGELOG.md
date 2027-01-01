@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0 (2026-12-27)
+
+- Synced `src/coccl-extend` to upstream commit `bc60861` (M1/M2 plan compiler,
+  per-stage collective config, probe API, M5.4 envelope-guided tuner basis).
+- Regenerated the L1 patch against the public `HYGON-AI/rccl-dtk` branch
+  `dtk-26.04` (`5c890362fee6dedf3a8febc00cc15bbb3a18199e`); it keeps the
+  `src/enqueue.cc` `UserAlgo` guards (11 files total) and restores the
+  upstream `Makefile` copyright header (no upstream copyright/license notice
+  is deleted).
+- Added `tools/tuner/` (local incremental basis tuner, candidate/DAG search,
+  TOML exporter, M5.4 envelope searcher) and `tools/probe/` (`coccl_probe`
+  source); build the probe with `make probe` into `build/bin/coccl_probe`.
+- The root Makefile defaults to the single GPU architecture `ARCH=gfx936`
+  (override with e.g. `ARCH=gfx938`) and accepts `CODECS_TARGETS` (e.g. `dietgpu`) to skip the long
+  `sdp4bit` codec build; `scripts/build.sh` isolates RCCL's own build
+  directory from the outer Makefile's `BUILD_DIR`/`MAKEFLAGS`.
+- Kept the open-source review changes (`LICENSE.txt`, `NOTICE`,
+  `THIRD_PARTY_NOTICES.md`, `docs/RELEASING.md`, `tests/check-compliance.sh`,
+  `scripts/hcu-build-log.sh`, HCU build-log filtering in `make rccl-build` and
+  `make tests`, `make check-compliance`).
+- Version bumped to 0.3.0.
+
 ## 0.2.0 (2026-12-15)
 
 - Synced `src/coccl-extend` to `coccl_dcu@127181b` and regenerated the L1

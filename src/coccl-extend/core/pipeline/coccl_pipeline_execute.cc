@@ -136,36 +136,56 @@ void destroyResources(cocclPipelineResources* resources) {
         (void)cudaEventDestroy(resources->events[phase][slice]);
       }
     }
-    if (resources->streams[phase] != nullptr) {
-      (void)cudaStreamDestroy(resources->streams[phase]);
-    }
+  }
+  if (resources->commStream != nullptr) {
+    (void)cudaStreamDestroy(resources->commStream);
+  }
+  if (resources->codecStream != nullptr) {
+    (void)cudaStreamDestroy(resources->codecStream);
   }
   if (resources->inputReady != nullptr) {
     (void)cudaEventDestroy(resources->inputReady);
   }
-  for (int slot = 0; slot < kCocclPipelineRawRingSlots; ++slot) {
+  for (int slot = 0; slot < kCocclMaxRingSlots; ++slot) {
     if (resources->inputRawConsumed[slot] != nullptr) {
       (void)cudaEventDestroy(resources->inputRawConsumed[slot]);
     }
     if (resources->outputRawConsumed[slot] != nullptr) {
       (void)cudaEventDestroy(resources->outputRawConsumed[slot]);
     }
-  }
-  for (int slot = 0; slot < 2; ++slot) {
-    if (resources->ringExchangeDone[slot] != nullptr) {
-      (void)cudaEventDestroy(resources->ringExchangeDone[slot]);
+    cocclPipelineFrameResources& frames = resources->frameResources;
+    if (frames.sendMetadata[slot] != nullptr) {
+      (void)cudaFreeHost(frames.sendMetadata[slot]);
     }
-    if (resources->ringDecodeDone[slot] != nullptr) {
-      (void)cudaEventDestroy(resources->ringDecodeDone[slot]);
+    if (frames.recvMetadata[slot] != nullptr) {
+      (void)cudaFreeHost(frames.recvMetadata[slot]);
+    }
+    free(frames.exchanges[slot]);
+    if (frames.lmaxScratch[slot] != nullptr) {
+      (void)cudaFree(frames.lmaxScratch[slot]);
+    }
+    if (frames.lmaxHost[slot] != nullptr) {
+      (void)cudaFreeHost(frames.lmaxHost[slot]);
+    }
+    if (frames.lmaxExpandBuf[slot] != nullptr) {
+      (void)cudaFree(frames.lmaxExpandBuf[slot]);
+    }
+    for (unsigned char* retired : frames.lmaxExpandRetired[slot]) {
+      (void)cudaFree(retired);
+    }
+    if (frames.evEnc[slot] != nullptr) {
+      (void)cudaEventDestroy(frames.evEnc[slot]);
+    }
+    if (frames.evMetaCopy[slot] != nullptr) {
+      (void)cudaEventDestroy(frames.evMetaCopy[slot]);
+    }
+    if (frames.evPayloadDone[slot] != nullptr) {
+      (void)cudaEventDestroy(frames.evPayloadDone[slot]);
+    }
+    if (frames.evSlotFree[slot] != nullptr) {
+      (void)cudaEventDestroy(frames.evSlotFree[slot]);
     }
   }
-  if (resources->frameResources.sendMetadata != nullptr) {
-    (void)cudaFreeHost(resources->frameResources.sendMetadata);
-  }
-  if (resources->frameResources.recvMetadata != nullptr) {
-    (void)cudaFreeHost(resources->frameResources.recvMetadata);
-  }
-  free(resources->frameResources.exchanges);
   delete resources;
 }
 
@@ -180,17 +200,19 @@ ncclResult_t createResources(cocclPipelineResources** output) {
   int greatestPriority = 0;
   CUDACHECK(cudaDeviceGetStreamPriorityRange(&leastPriority,
                                               &greatestPriority));
+  cudaError_t cudaResult = cudaStreamCreateWithPriority(
+      &resources->commStream, cudaStreamNonBlocking, greatestPriority);
+  if (cudaResult != cudaSuccess) {
+    destroyResources(resources);
+    return ncclUnhandledCudaError;
+  }
+  cudaResult = cudaStreamCreateWithPriority(
+      &resources->codecStream, cudaStreamNonBlocking, leastPriority);
+  if (cudaResult != cudaSuccess) {
+    destroyResources(resources);
+    return ncclUnhandledCudaError;
+  }
   for (int phase = 0; phase < kCocclPipelinePhysicalStages; ++phase) {
-    const int priority = phase == cocclPipelinePhasePack ||
-            phase == cocclPipelinePhaseUnpack
-        ? leastPriority
-        : greatestPriority;
-    cudaError_t cudaResult = cudaStreamCreateWithPriority(
-        &resources->streams[phase], cudaStreamNonBlocking, priority);
-    if (cudaResult != cudaSuccess) {
-      destroyResources(resources);
-      return ncclUnhandledCudaError;
-    }
     for (int slice = 0; slice < resources->depth; ++slice) {
       cudaResult = cudaEventCreateWithFlags(
           &resources->events[phase][slice], cudaEventDisableTiming);
@@ -205,7 +227,7 @@ ncclResult_t createResources(cocclPipelineResources** output) {
     destroyResources(resources);
     return ncclUnhandledCudaError;
   }
-  for (int slot = 0; slot < kCocclPipelineRawRingSlots; ++slot) {
+  for (int slot = 0; slot < kCocclMaxRingSlots; ++slot) {
     if (cudaEventCreateWithFlags(resources->inputRawConsumed + slot,
                                  cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(resources->outputRawConsumed + slot,
@@ -213,11 +235,14 @@ ncclResult_t createResources(cocclPipelineResources** output) {
       destroyResources(resources);
       return ncclUnhandledCudaError;
     }
-  }
-  for (int slot = 0; slot < 2; ++slot) {
-    if (cudaEventCreateWithFlags(resources->ringExchangeDone + slot,
+    cocclPipelineFrameResources& frames = resources->frameResources;
+    if (cudaEventCreateWithFlags(&frames.evEnc[slot],
                                  cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(resources->ringDecodeDone + slot,
+        cudaEventCreateWithFlags(&frames.evMetaCopy[slot],
+                                 cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&frames.evPayloadDone[slot],
+                                 cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&frames.evSlotFree[slot],
                                  cudaEventDisableTiming) != cudaSuccess) {
       destroyResources(resources);
       return ncclUnhandledCudaError;
@@ -362,100 +387,6 @@ ncclResult_t cocclPipelineInternal::prepareExecution(
 
 namespace {
 
-// P2b frame ring: the last framed AllGather of a depth-1 pipeline keeps only
-// `ringFrames` frames of its receive temp. Wave w sends this rank's frame w to
-// every peer and gathers every peer's frame w into slots (w%waves)*nRanks+peer,
-// then decodes those frames straight into the caller's output. Covering all
-// peers per wave is required: the p2p connections are established lazily per
-// pair, and a pair whose two directions land in different groups deadlocks in
-// ncclTransportP2pSetup.
-ncclResult_t runRingedGatherDecode(
-    const cocclPipelineContext& context,
-    const cocclPipelineWorkspace& workspace,
-    cocclPipelineResources* resources,
-    const cocclPipelineStageContext& stageContext,
-    int stage, int ringFrames, cocclPipelineEdge* edge) {
-  const cocclPipelineStage* pipelineStage = context.spec->stages + stage;
-  const cocclPipelineStageOutput output =
-      stageOutput(context, workspace, stage, 0);
-  const cocclPipelineStageOutput decodedOutput =
-      stageOutput(context, workspace, stage + 1, 0);
-  const size_t chunks = edge->logicalChunks;
-  const size_t stride = output.frameStrideBytes;
-  const size_t chunkBytes = stageContext.rawSliceBytes;
-  const int* owners = stageContext.outputChunkOwner;
-  if (resources == nullptr || pipelineStage->comm == nullptr ||
-      pipelineStage->comm->nRanks <= 0 || output.ptr == nullptr ||
-      output.frameMetadata == nullptr || decodedOutput.ptr == nullptr ||
-      edge->compressor == nullptr || stride == 0 || chunkBytes == 0 ||
-      chunks == 0) {
-    return ncclInvalidUsage;
-  }
-  const size_t nRanks = (size_t)pipelineStage->comm->nRanks;
-  if (ringFrames <= 0 || (size_t)ringFrames % nRanks != 0) {
-    return ncclInvalidUsage;
-  }
-  const size_t waves = (size_t)ringFrames / nRanks;
-  if (waves == 0 || waves >= chunks) {
-    return ncclInvalidUsage;
-  }
-  const cudaStream_t exchangeStream = context.spec->stream;
-  const cudaStream_t decodeStream =
-      resources->streams[cocclPipelinePhaseUnpack];
-  // Every frame's metadata is exchanged and read once; the waves only touch
-  // the payload slots.
-  NCCLCHECK(cocclPreparePipelineFrameExchange(
-      &stageContext, pipelineStage, edge, &output, exchangeStream));
-  NCCLCHECK(cocclReadPipelineFrameMetadata(
-      &stageContext, pipelineStage, edge, &output, exchangeStream));
-
-  for (size_t wave = 0; wave < chunks; ++wave) {
-    const size_t buffer = wave % waves;
-    if (wave >= waves) {
-      CUDACHECK(cudaStreamWaitEvent(
-          exchangeStream,
-          resources->ringDecodeDone[(wave - waves) % 2], 0));
-    }
-    NCCLCHECK(cocclCommitPipelineFrameExchangeWave(
-        &stageContext, pipelineStage, edge, &output, exchangeStream,
-        ringFrames, (int)waves, (int)wave));
-    CUDACHECK(cudaEventRecord(
-        resources->ringExchangeDone[wave % 2], exchangeStream));
-    CUDACHECK(cudaStreamWaitEvent(
-        decodeStream, resources->ringExchangeDone[wave % 2], 0));
-    const size_t slotBase = buffer * nRanks;
-    for (size_t peer = 0; peer < nRanks; ++peer) {
-      const size_t frame = peer * chunks + wave;
-      const cocclCompressorView frameView = {
-          static_cast<char*>(output.ptr) + (slotBase + peer) * stride,
-          stride, stride, stride, 1, edge->datatype,
-          output.frameMetadata + frame, stride};
-      const size_t owner = owners == nullptr ? frame : (size_t)owners[frame];
-      cocclCompressorView decoded = {
-          static_cast<char*>(decodedOutput.ptr) + owner * chunkBytes,
-          chunkBytes, chunkBytes, stageContext.rawSliceCount, 1,
-          stageContext.rawDatatype, nullptr, 0};
-      NCCLCHECK(ncclDecompress(edge->compressor, frameView, &decoded,
-                               decodeStream, &stageContext.compressorScope));
-    }
-    CUDACHECK(cudaEventRecord(
-        resources->ringDecodeDone[wave % 2], decodeStream));
-  }
-  CUDACHECK(cudaStreamWaitEvent(
-      exchangeStream, resources->ringDecodeDone[(chunks - 1) % 2], 0));
-
-  // The fused stage produces the same edge the plain AllGather stage would.
-  edge->ptr = decodedOutput.ptr;
-  edge->bytes = chunks * nRanks * chunkBytes;
-  edge->totalElements = stageContext.rawSliceCount * chunks * nRanks;
-  edge->datatype = stageContext.rawDatatype;
-  edge->logicalChunks = chunks * nRanks;
-  edge->compressor = nullptr;
-  edge->frameMetadata = nullptr;
-  edge->frameStrideBytes = 0;
-  return ncclSuccess;
-}
-
 ncclResult_t runSerial(const cocclPipelineContext& context,
                        const cocclPipelineWorkspace& workspace,
                        cocclPipelineResources* resources) {
@@ -472,16 +403,6 @@ ncclResult_t runSerial(const cocclPipelineContext& context,
         context.spec->stream));
   }
   for (int stage = 0; stage < context.spec->stageCount; ++stage) {
-    const int tempIndex = context.plan.stageOutputTemp[stage];
-    const int ringFrames =
-        tempIndex >= 0 ? context.plan.temps[tempIndex].ringFrames : 0;
-    if (ringFrames > 0 && stage + 2 == context.spec->stageCount) {
-      NCCLCHECK(runRingedGatherDecode(
-          context, workspace, resources, stageContext, stage, ringFrames,
-          &edge));
-      ++stage;  // the trailing Decompress is fused into the wave loop
-      continue;
-    }
     const cocclPipelineStageOutput output =
         stageOutput(context, workspace, stage, 0);
     NCCLCHECK(runStage(
@@ -501,53 +422,175 @@ ncclResult_t runSerial(const cocclPipelineContext& context,
   return ncclSuccess;
 }
 
-inline ncclResult_t packSlice(
-    const cocclPipelineContext& context,
-    const cocclPipelineWorkspace& workspace,
-    cocclPipelineResources* resources,
-    const cocclPipelineStageContext& stageContext,
-    int slice, bool reusesInputRaw, cocclPipelineEdge* edge) {
-  const int rawSlot = slice % kCocclPipelineRawRingSlots;
-  if (reusesInputRaw && slice >= kCocclPipelineRawRingSlots) {
-    CUDACHECK(cudaStreamWaitEvent(
-        resources->streams[cocclPipelinePhasePack],
-        resources->inputRawConsumed[rawSlot], 0));
+bool stageIsCommunication(const cocclPipelineStage& stage) {
+  switch (stage.kind) {
+    case cocclPipelineStageAllToAll:
+    case cocclPipelineStageAllGather:
+    case cocclPipelineStageReduceScatter:
+    case cocclPipelineStageSendRecv:
+      return true;
+    default:
+      return false;
   }
-  const cocclPipelineStage pack = cocclPipelinePack();
-  const cocclPipelineStageOutput packOutput = {
-      tempPtr(context, workspace, slice,
-              context.plan.inputStagingTemp),
-      edge->bytes, nullptr, 0};
-  NCCLCHECK(runStage(
-      &stageContext, &pack, edge, &packOutput,
-      resources->streams[cocclPipelinePhasePack]));
-  NCCLCHECK(recordPhase(resources, cocclPipelinePhasePack, slice));
+}
+
+// Records evEnc after the codec prefix (implicit Pack plus leading local codec
+// stages) has been submitted on codecStream. Writes the first explicit stage
+// not covered by the prefix through prefixEndOut.
+ncclResult_t scheduleSlicePrefix(const cocclPipelineContext& context,
+                                 const cocclPipelineWorkspace& workspace,
+                                 cocclPipelineResources* resources, int slice,
+                                 int* prefixEndOut) {
+  const int slot = slice % context.ringSlots;
+  cocclPipelineStageContext stageContext = stageContextForSlice(context, slice);
+  cocclPipelineEdge& edge = resources->slices[slice].edge;
+  edge = inputEdge(context, slice);
+  if (slice >= context.ringSlots) {
+    CUDACHECK(cudaStreamWaitEvent(resources->codecStream,
+                                  resources->frameResources.evSlotFree[slot],
+                                  0));
+  }
+  if (context.plan.inputStagingTemp >= 0) {
+    const cocclPipelineStage pack = cocclPipelinePack();
+    const cocclPipelineStageOutput output = {
+        tempPtr(context, workspace, slice, context.plan.inputStagingTemp),
+        edge.bytes, nullptr, 0};
+    NCCLCHECK(runStage(&stageContext, &pack, &edge, &output,
+                       resources->codecStream));
+  }
+  int stage = 0;
+  while (stage < context.spec->stageCount &&
+         !stageIsCommunication(context.spec->stages[stage])) {
+    const cocclPipelineStageOutput output =
+        stageOutput(context, workspace, stage, slice);
+    NCCLCHECK(runStage(&stageContext, context.spec->stages + stage, &edge,
+                       &output, resources->codecStream));
+    ++stage;
+  }
+  CUDACHECK(cudaEventRecord(resources->frameResources.evEnc[slot],
+                            resources->codecStream));
+  *prefixEndOut = stage;
   return ncclSuccess;
 }
 
-inline ncclResult_t unpackSlice(
-    const cocclPipelineContext& context, cocclPipelineResources* resources,
-    const cocclPipelineStageContext& stageContext, int slice,
-    int finalStagePhase, bool reusesOutputRaw, cocclPipelineEdge* edge) {
-  const int rawSlot = slice % kCocclPipelineRawRingSlots;
-  NCCLCHECK(waitForPhase(resources, cocclPipelinePhaseUnpack,
-                          finalStagePhase, slice));
-  const cocclPipelineStage unpack = cocclPipelineUnpack();
-  const cocclPipelineStageOutput unpackOutput = {
-      static_cast<char*>(context.spec->output) +
-          context.slices[slice].byteOffset,
-      edge->bytes, nullptr, 0};
-  NCCLCHECK(runStage(
-      &stageContext, &unpack, edge, &unpackOutput,
-      resources->streams[cocclPipelinePhaseUnpack]));
-  if (reusesOutputRaw) {
-    CUDACHECK(cudaEventRecord(
-        resources->outputRawConsumed[rawSlot],
-        resources->streams[cocclPipelinePhaseUnpack]));
+// Rolling dual-stream Lookahead: codecStream runs only local GPU compute and
+// device copies; commStream is the sole stream issuing NCCL/RCCL operations,
+// always in globally increasing (slice, stage) order. No cudaStreamSynchronize
+// appears inside the slice loop: metadata D2H waits a per-slot event instead.
+ncclResult_t runDualStreamOverlap(
+    const cocclPipelineContext& context,
+    const cocclPipelineWorkspace& workspace,
+    cocclPipelineResources* resources) {
+  const int sliceCount = context.depth;
+  const int stageCount = context.spec->stageCount;
+  bool prefixScheduled[kCocclPipelineMaxDepth] = {};
+  int prefixEnd[kCocclPipelineMaxDepth] = {};
+
+  CUDACHECK(cudaEventRecord(resources->inputReady, context.spec->stream));
+  CUDACHECK(cudaStreamWaitEvent(resources->codecStream,
+                                resources->inputReady, 0));
+
+  NCCLCHECK(scheduleSlicePrefix(
+      context, workspace, resources, 0, &prefixEnd[0]));
+  prefixScheduled[0] = true;
+
+  int lastCommStage = -1;
+  for (int stage = stageCount - 1; stage >= 0; --stage) {
+    if (stageIsCommunication(context.spec->stages[stage])) {
+      lastCommStage = stage;
+      break;
+    }
   }
-  if (slice == context.depth - 1) {
-    NCCLCHECK(recordPhase(resources, cocclPipelinePhaseUnpack, slice));
+
+  for (int slice = 0; slice < sliceCount; ++slice) {
+    const int slot = slice % context.ringSlots;
+    cocclPipelineStageContext stageContext =
+        stageContextForSlice(context, slice);
+    if (!prefixScheduled[slice]) {
+      NCCLCHECK(scheduleSlicePrefix(
+          context, workspace, resources, slice, &prefixEnd[slice]));
+      prefixScheduled[slice] = true;
+    }
+
+    // One-slice lookahead: queue slice+1 Pack/Compress before the host blocks
+    // on this slice's metadata copy. Only safe when slots don't alias.
+    if (context.ringSlots >= 2 && slice + 1 < sliceCount &&
+        !prefixScheduled[slice + 1]) {
+      NCCLCHECK(scheduleSlicePrefix(
+          context, workspace, resources, slice + 1, &prefixEnd[slice + 1]));
+      prefixScheduled[slice + 1] = true;
+    }
+
+    cocclPipelineEdge& edge = resources->slices[slice].edge;
+    bool codecWaitedPayload = false;
+    const int firstStage = prefixEnd[slice];
+    for (int stage = firstStage; stage < stageCount; ++stage) {
+      const cocclPipelineStage& pipelineStage = context.spec->stages[stage];
+      const int phase = cocclPipelinePhaseFirstStage + stage;
+      const cocclPipelineStageOutput output =
+          stageOutput(context, workspace, stage, slice);
+      const bool comm = stageIsCommunication(pipelineStage);
+      cudaStream_t stream = comm ? resources->commStream
+                                 : resources->codecStream;
+      if (stage == firstStage) {
+        CUDACHECK(cudaStreamWaitEvent(
+            stream, resources->frameResources.evEnc[slot], 0));
+      } else if (comm) {
+        CUDACHECK(cudaStreamWaitEvent(stream,
+                                      resources->events[phase - 1][slice], 0));
+      } else if (stage > lastCommStage) {
+        // Trailing codec suffix waits for all payload communication.
+        if (!codecWaitedPayload) {
+          CUDACHECK(cudaStreamWaitEvent(
+              resources->codecStream,
+              resources->frameResources.evPayloadDone[slot], 0));
+          codecWaitedPayload = true;
+        }
+      } else {
+        // Codec between communication stages chains after the previous leg.
+        CUDACHECK(cudaStreamWaitEvent(
+            resources->codecStream,
+            resources->events[phase - 1][slice], 0));
+      }
+      NCCLCHECK(runStage(&stageContext, &pipelineStage, &edge, &output,
+                         stream));
+      CUDACHECK(cudaEventRecord(resources->events[phase][slice], stream));
+      if (comm && stage == lastCommStage) {
+        CUDACHECK(cudaEventRecord(
+            resources->frameResources.evPayloadDone[slot],
+            resources->commStream));
+      }
+    }
+
+    if (context.plan.outputStagingTemp >= 0) {
+      if (lastCommStage >= 0 && !codecWaitedPayload) {
+        CUDACHECK(cudaStreamWaitEvent(
+            resources->codecStream,
+            resources->frameResources.evPayloadDone[slot], 0));
+        codecWaitedPayload = true;
+      }
+      const cocclPipelineStage unpack = cocclPipelineUnpack();
+      const cocclPipelineStageOutput output = {
+          static_cast<char*>(context.spec->output) +
+              context.slices[slice].byteOffset,
+          edge.bytes, nullptr, 0};
+      NCCLCHECK(runStage(&stageContext, &unpack, &edge, &output,
+                         resources->codecStream));
+    }
+    if (lastCommStage >= 0 && !codecWaitedPayload) {
+      // No suffix stage: still order slot release after payload completion.
+      CUDACHECK(cudaStreamWaitEvent(
+          resources->codecStream,
+          resources->frameResources.evPayloadDone[slot], 0));
+    }
+    CUDACHECK(cudaEventRecord(resources->frameResources.evSlotFree[slot],
+                              resources->codecStream));
   }
+
+  const int finalSlot = (sliceCount - 1) % context.ringSlots;
+  CUDACHECK(cudaStreamWaitEvent(
+      context.spec->stream,
+      resources->frameResources.evSlotFree[finalSlot], 0));
   return ncclSuccess;
 }
 
@@ -555,187 +598,13 @@ ncclResult_t runFramedOverlap(
     const cocclPipelineContext& context,
     const cocclPipelineWorkspace& workspace,
     cocclPipelineResources* resources) {
-  const int finalStagePhase =
-      cocclPipelinePhaseFirstStage + context.spec->stageCount - 1;
-  const bool stagesInput = context.plan.inputStagingTemp >= 0;
-  CUDACHECK(cudaEventRecord(resources->inputReady, context.spec->stream));
-  CUDACHECK(cudaStreamWaitEvent(
-      resources->streams[stagesInput ? cocclPipelinePhasePack
-                                    : cocclPipelinePhaseFirstStage],
-      resources->inputReady, 0));
-  const bool reusesInputRaw =
-      context.plan.workspaceKind == cocclPipelineWorkspaceSplit &&
-      context.plan.inputStagingTemp >= 0;
-  const bool reusesOutputRaw =
-      context.plan.workspaceKind == cocclPipelineWorkspaceSplit &&
-      context.plan.outputStagingTemp >= 0;
-
-  for (int slice = 0; slice < context.depth; ++slice) {
-    const cocclPipelineStageContext stageContext =
-        stageContextForSlice(context, slice);
-    const int rawSlot = slice % kCocclPipelineRawRingSlots;
-    cocclPipelineEdge& edge = resources->slices[slice].edge;
-    edge = inputEdge(context, slice);
-    if (stagesInput) {
-      NCCLCHECK(packSlice(
-          context, workspace, resources, stageContext, slice,
-          reusesInputRaw, &edge));
-    }
-
-    const int phase = cocclPipelinePhaseFirstStage;
-    if (stagesInput) {
-      NCCLCHECK(waitForPhase(
-          resources, phase, cocclPipelinePhasePack, slice));
-    }
-    const cocclPipelineStageOutput output =
-        stageOutput(context, workspace, 0, slice);
-    NCCLCHECK(runStage(
-        &stageContext, context.spec->stages, &edge, &output,
-        resources->streams[phase]));
-    if (reusesInputRaw) {
-      CUDACHECK(cudaEventRecord(
-          resources->inputRawConsumed[rawSlot],
-          resources->streams[phase]));
-    }
-    NCCLCHECK(recordPhase(resources, phase, slice));
-  }
-
-  for (int stage = 1; stage < context.spec->stageCount; ++stage) {
-    const int phase = cocclPipelinePhaseFirstStage + stage;
-    const int previousPhase = phase - 1;
-    const bool variable = cocclPipelineStageUsesFrameExchange(
-        context.spec->stages[stage], resources->slices[0].edge);
-    const bool finalStage = stage + 1 == context.spec->stageCount;
-
-    if (variable) {
-      for (int slice = 0; slice < context.depth; ++slice) {
-        const cocclPipelineStageContext stageContext =
-            stageContextForSlice(context, slice);
-        NCCLCHECK(waitForPhase(
-            resources, phase, previousPhase, slice));
-        resources->slices[slice].output =
-            stageOutput(context, workspace, stage, slice);
-        NCCLCHECK(cocclPreparePipelineFrameExchange(
-            &stageContext, context.spec->stages + stage,
-            &resources->slices[slice].edge, &resources->slices[slice].output,
-            resources->streams[phase]));
-      }
-      for (int slice = 0; slice < context.depth; ++slice) {
-        const cocclPipelineStageContext stageContext =
-            stageContextForSlice(context, slice);
-        NCCLCHECK(cocclCommitPipelineFrameExchange(
-            &stageContext, context.spec->stages + stage,
-            &resources->slices[slice].edge, &resources->slices[slice].output,
-            resources->streams[phase]));
-        NCCLCHECK(recordPhase(resources, phase, slice));
-      }
-      continue;
-    }
-
-    for (int slice = 0; slice < context.depth; ++slice) {
-      const cocclPipelineStageContext stageContext =
-          stageContextForSlice(context, slice);
-      const int rawSlot = slice % kCocclPipelineRawRingSlots;
-      NCCLCHECK(waitForPhase(
-          resources, phase, previousPhase, slice));
-      if (reusesOutputRaw && finalStage &&
-          slice >= kCocclPipelineRawRingSlots) {
-        CUDACHECK(cudaStreamWaitEvent(
-            resources->streams[phase],
-            resources->outputRawConsumed[rawSlot], 0));
-      }
-      cocclPipelineEdge& edge = resources->slices[slice].edge;
-      const cocclPipelineStageOutput output =
-          stageOutput(context, workspace, stage, slice);
-      NCCLCHECK(runStage(
-          &stageContext, context.spec->stages + stage,
-          &edge, &output, resources->streams[phase]));
-      NCCLCHECK(recordPhase(resources, phase, slice));
-
-      if (finalStage && context.plan.outputStagingTemp >= 0) {
-        NCCLCHECK(unpackSlice(
-            context, resources, stageContext, slice, phase,
-            reusesOutputRaw, &edge));
-      }
-    }
-  }
-
-  const int completionPhase = context.plan.outputStagingTemp >= 0
-      ? cocclPipelinePhaseUnpack : finalStagePhase;
-  CUDACHECK(cudaStreamWaitEvent(
-      context.spec->stream,
-      resources->events[completionPhase][context.depth - 1], 0));
-  return ncclSuccess;
+  return runDualStreamOverlap(context, workspace, resources);
 }
 
 ncclResult_t runOverlap(const cocclPipelineContext& context,
                         const cocclPipelineWorkspace& workspace,
                         cocclPipelineResources* resources) {
-  const int finalStagePhase =
-      cocclPipelinePhaseFirstStage + context.spec->stageCount - 1;
-  const bool stagesInput = context.plan.inputStagingTemp >= 0;
-  CUDACHECK(cudaEventRecord(resources->inputReady, context.spec->stream));
-  CUDACHECK(cudaStreamWaitEvent(
-      resources->streams[stagesInput ? cocclPipelinePhasePack
-                                    : cocclPipelinePhaseFirstStage],
-      resources->inputReady, 0));
-  const bool reusesInputRaw =
-      context.plan.workspaceKind == cocclPipelineWorkspaceSplit &&
-      context.plan.inputStagingTemp >= 0;
-  const bool reusesOutputRaw =
-      context.plan.workspaceKind == cocclPipelineWorkspaceSplit &&
-      context.plan.outputStagingTemp >= 0;
-
-  for (int slice = 0; slice < context.depth; ++slice) {
-    const cocclPipelineStageContext stageContext =
-        stageContextForSlice(context, slice);
-    const int rawSlot = slice % kCocclPipelineRawRingSlots;
-    cocclPipelineEdge edge = inputEdge(context, slice);
-
-    if (stagesInput) {
-      NCCLCHECK(packSlice(
-          context, workspace, resources, stageContext, slice,
-          reusesInputRaw, &edge));
-    }
-
-    for (int stage = 0; stage < context.spec->stageCount; ++stage) {
-      const int phase = cocclPipelinePhaseFirstStage + stage;
-      if (stage != 0 || stagesInput) {
-        NCCLCHECK(waitForPhase(resources, phase, phase - 1, slice));
-      }
-      const bool finalStage = stage + 1 == context.spec->stageCount;
-      if (reusesOutputRaw && finalStage &&
-          slice >= kCocclPipelineRawRingSlots) {
-        CUDACHECK(cudaStreamWaitEvent(
-            resources->streams[phase],
-            resources->outputRawConsumed[rawSlot], 0));
-      }
-      const cocclPipelineStageOutput output =
-          stageOutput(context, workspace, stage, slice);
-      NCCLCHECK(runStage(
-          &stageContext, context.spec->stages + stage, &edge,
-          &output, resources->streams[phase]));
-      if (reusesInputRaw && stage == 0) {
-        CUDACHECK(cudaEventRecord(
-            resources->inputRawConsumed[rawSlot],
-            resources->streams[phase]));
-      }
-      NCCLCHECK(recordPhase(resources, phase, slice));
-    }
-
-    if (context.plan.outputStagingTemp >= 0) {
-      NCCLCHECK(unpackSlice(
-          context, resources, stageContext, slice, finalStagePhase,
-          reusesOutputRaw, &edge));
-    }
-  }
-
-  const int completionPhase = context.plan.outputStagingTemp >= 0
-      ? cocclPipelinePhaseUnpack : finalStagePhase;
-  CUDACHECK(cudaStreamWaitEvent(
-      context.spec->stream,
-      resources->events[completionPhase][context.depth - 1], 0));
-  return ncclSuccess;
+  return runDualStreamOverlap(context, workspace, resources);
 }
 
 }  // namespace
@@ -772,16 +641,18 @@ static ncclResult_t cocclRunPipelineWithLayout(
 }
 
 ncclResult_t cocclRunPipeline(const cocclPipelineSpec* spec) {
-  const bool singleNode = spec->ownerComm->localRanks ==
-      spec->ownerComm->nRanks;
-  // Raw boundary copies cost more than slice overlap recovers on one node.
   const cocclPipelineConfig& config = cocclGetConfig().pipeline;
-  const bool serialFixedLayout =
-      singleNode && !pipelineUsesFramedCompressor(spec);
-  if (serialFixedLayout || !config.autoDepth) {
+  if (spec->sliceBytes > 0) {
     return cocclRunPipelineWithLayout(
-        spec, serialFixedLayout ? 1 : config.depth, 0,
-        kCocclPipelineMaxDepth);
+        spec, 1, spec->sliceBytes, kCocclPipelineMaxDepth);
+  }
+  if (spec->depth > 0) {
+    return cocclRunPipelineWithLayout(
+        spec, spec->depth, 0, kCocclPipelineMaxDepth);
+  }
+  if (!config.autoDepth) {
+    return cocclRunPipelineWithLayout(
+        spec, config.depth, 0, kCocclPipelineMaxDepth);
   }
   const cocclPipelineTuningDecision tuning =
       cocclAutotunePipelineLayout(spec);

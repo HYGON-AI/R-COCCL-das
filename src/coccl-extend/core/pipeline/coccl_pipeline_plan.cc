@@ -5,8 +5,13 @@
 #include "comm.h"
 #include "core/compression/compress.h"
 #include "core/config/coccl_config.h"
+#include "debug.h"
+
+#include <stdlib.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 
 namespace {
 
@@ -139,7 +144,7 @@ bool relocateFrameMetadata(cocclPipelinePlan* plan) {
   return true;
 }
 
-bool buildUnifiedWorkspace(const cocclPipelinePlan& logical, int depth,
+bool buildUnifiedWorkspace(const cocclPipelinePlan& logical, int ringSlots,
                            cocclPipelinePlan* candidate) {
   *candidate = logical;
   candidate->workspaceKind = cocclPipelineWorkspaceUnified;
@@ -154,7 +159,7 @@ bool buildUnifiedWorkspace(const cocclPipelinePlan& logical, int depth,
   }
   if (!relocateFrameMetadata(candidate)) return false;
   if (!cocclPipelineCheckedMultiply(candidate->registeredSliceBytes,
-                                    (size_t)depth,
+                                    (size_t)ringSlots,
                                     &candidate->registeredBytes)) {
     return false;
   }
@@ -162,7 +167,7 @@ bool buildUnifiedWorkspace(const cocclPipelinePlan& logical, int depth,
   return true;
 }
 
-bool buildSplitWorkspace(const cocclPipelinePlan& logical, int depth,
+bool buildSplitWorkspace(const cocclPipelinePlan& logical, int ringSlots,
                          cocclPipelinePlan* candidate) {
   *candidate = logical;
   candidate->workspaceKind = cocclPipelineWorkspaceSplit;
@@ -179,8 +184,7 @@ bool buildSplitWorkspace(const cocclPipelinePlan& logical, int depth,
     item.offset = candidate->rawBytes;
     size_t ringBytes = 0;
     if (!cocclPipelineCheckedMultiply(
-            item.alignedBytes, (size_t)kCocclPipelineRawRingSlots,
-            &ringBytes) ||
+            item.alignedBytes, (size_t)ringSlots, &ringBytes) ||
         !cocclPipelineCheckedAdd(candidate->rawBytes, ringBytes,
                                  &candidate->rawBytes)) {
       return false;
@@ -201,7 +205,7 @@ bool buildSplitWorkspace(const cocclPipelinePlan& logical, int depth,
   }
   if (!relocateFrameMetadata(candidate)) return false;
   if (!cocclPipelineCheckedMultiply(candidate->registeredSliceBytes,
-                                    (size_t)depth,
+                                    (size_t)ringSlots,
                                     &candidate->registeredBytes) ||
       !cocclPipelineCheckedAdd(candidate->registeredBytes,
                                candidate->rawBytes,
@@ -236,27 +240,13 @@ cocclPipelineTempRole outputRole(cocclPipelineStageKind kind) {
 }
 
 ncclResult_t addTemp(cocclPipelinePlan* plan, cocclPipelineTempRole role,
-                     const cocclPipelinePlannedEdge& edge, int ringFrames,
-                     int* tempIndex) {
+                     const cocclPipelinePlannedEdge& edge, int* tempIndex) {
   cocclPipelineTempPlan& temp = plan->temps[plan->tempCount];
   temp.role = role;
   temp.payloadBytes = edge.bytes;
   temp.frameStrideBytes = edge.frameStrideBytes;
   temp.frameMetadataSliceOffset = SIZE_MAX;
-  temp.ringFrames = 0;
-  // P2b: keep only `ringFrames` frames of the payload. Frame metadata stays
-  // full-size (it is relocated to its own slab by relocateFrameMetadata), so
-  // the planner can still describe every frame.
-  if (ringFrames > 0 && edge.framed && edge.frameStrideBytes > 0 &&
-      edge.logicalChunks > (size_t)ringFrames) {
-    const size_t ringBytes = edge.frameStrideBytes * (size_t)ringFrames;
-    temp.payloadBytes = ringBytes;
-    temp.ringFrames = ringFrames;
-  }
   temp.logicalBytes = edge.bytes;
-  if (temp.payloadBytes != edge.bytes) {
-    temp.logicalBytes = temp.payloadBytes;
-  }
   if (edge.framed) {
     if (!cocclAlignPipelineBytes(
             temp.payloadBytes, &temp.frameMetadataOffset) ||
@@ -302,6 +292,37 @@ ncclResult_t queryEncodedBound(
       rawShape.logicalChunks, rawShape.datatype, encodedBytes);
 }
 
+// Framed stage outputs store chunk i at i * stride. The stride is rounded up
+// to the 32-byte slot alignment required by the framed codecs (16 B for float
+// archives, 32 B for byte ANS headers); the output capacity must cover every
+// chunk at that rounded stride, otherwise a stage writing the last frame would
+// run past stageOutputCapacityBytes.
+constexpr size_t kCocclFramedStrideAlignment = 32;
+
+ncclResult_t planFramedEdge(size_t boundBytes, size_t chunks,
+                            size_t* strideBytes, size_t* capacityBytes) {
+  if (chunks == 0 || boundBytes == 0) return ncclInvalidUsage;
+  size_t stride = boundBytes / chunks;
+  if (boundBytes % chunks != 0) {
+    if (!cocclPipelineCheckedAdd(stride, 1, &stride)) {
+      return ncclInvalidArgument;
+    }
+  }
+  if (stride > SIZE_MAX - (kCocclFramedStrideAlignment - 1)) {
+    return ncclInvalidArgument;
+  }
+  stride = (stride + (kCocclFramedStrideAlignment - 1)) &
+           ~(kCocclFramedStrideAlignment - 1);
+  size_t capacity = 0;
+  if (!cocclPipelineCheckedMultiply(stride, chunks, &capacity) ||
+      capacity < boundBytes) {
+    return ncclInvalidArgument;
+  }
+  *strideBytes = stride;
+  *capacityBytes = capacity;
+  return ncclSuccess;
+}
+
 ncclResult_t planStageOutput(
     const cocclPipelineContext* context, const cocclPipelineStage& stage,
     size_t outputChunks, const cocclPipelinePlannedEdge& input,
@@ -317,9 +338,13 @@ ncclResult_t planStageOutput(
       if (!framed && encodedBytes > input.bytes) {
         encodedBytes = input.bytes;
       }
-      const size_t frameStrideBytes =
-          framed ? encodedBytes / input.logicalChunks : 0;
-      *output = {encodedBytes, encodedBytes, ncclInt8, outputChunks,
+      size_t frameStrideBytes = 0;
+      size_t capacityBytes = encodedBytes;
+      if (framed) {
+        NCCLCHECK(planFramedEdge(encodedBytes, input.logicalChunks,
+                                 &frameStrideBytes, &capacityBytes));
+      }
+      *output = {capacityBytes, capacityBytes, ncclInt8, outputChunks,
                  stage.compressor,
                  framed, frameStrideBytes};
       break;
@@ -339,8 +364,12 @@ ncclResult_t planStageOutput(
             stage.compressor, cocclCompressorOperationCompress, input,
             &encodedBytes));
         if (encodedBytes > input.bytes) encodedBytes = input.bytes;
-        *output = {encodedBytes, encodedBytes, ncclInt8, outputChunks,
-                   stage.compressor, true, encodedBytes};
+        size_t frameStrideBytes = 0;
+        size_t capacityBytes = 0;
+        NCCLCHECK(planFramedEdge(encodedBytes, outputChunks,
+                                 &frameStrideBytes, &capacityBytes));
+        *output = {capacityBytes, capacityBytes, ncclInt8, outputChunks,
+                   stage.compressor, true, frameStrideBytes};
       }
       break;
     case cocclPipelineStageAllGather:
@@ -383,9 +412,13 @@ ncclResult_t planStageOutput(
       }
       const bool framed = cocclCompressorSupports(
           stage.compressor, cocclCompressorCapabilityFramed);
-      const size_t frameStrideBytes =
-          framed ? genericBytes / rawOutput.logicalChunks : 0;
-      if (framed) plannedBytes = genericBytes;
+      size_t frameStrideBytes = 0;
+      size_t capacityBytes = plannedBytes;
+      if (framed) {
+        NCCLCHECK(planFramedEdge(genericBytes, rawOutput.logicalChunks,
+                                 &frameStrideBytes, &capacityBytes));
+        plannedBytes = capacityBytes;
+      }
       *output = {plannedBytes, plannedBytes, ncclInt8, outputChunks,
                  stage.compressor,
                  framed, frameStrideBytes};
@@ -398,51 +431,6 @@ ncclResult_t planStageOutput(
       break;
   }
   return ncclSuccess;
-}
-
-// P2b frame-ring eligibility for one stage output. The temp may hold only
-// `waves x nRanks` frames -- one frame per peer per wave -- when the output is
-// framed, carries more than one wave of chunks, and is consumed by the final
-// Decompress that writes straight into the caller's output (no output staging
-// temp). The executor fuses that exchange and Decompress into per-wave steps;
-// every other shape -- depth > 1 included -- falls back to the full-slice temp
-// on its own.
-int stageRingFrames(const cocclPipelineContext* context,
-                    const cocclPipelineSliceShape& slice, int stage,
-                    const cocclPipelinePlannedEdge& output) {
-  const int configured = cocclGetConfig().pipeline.frameRingWaves;
-  if (configured <= 0) return 0;
-  // Only the serial driver implements the fused wave exchange: with depth > 1
-  // runFramedOverlap would write every frame into the shrunken temp.
-  if (context->depth != 1) return 0;
-  const cocclPipelineSpec* spec = context->spec;
-  if (stage + 2 != spec->stageCount ||
-      spec->stages[stage + 1].kind != cocclPipelineStageDecompress ||
-      spec->stages[stage].kind != cocclPipelineStageAllGather ||
-      spec->stages[stage].comm == nullptr ||
-      spec->stages[stage].comm->nRanks <= 0) {
-    return 0;
-  }
-  const size_t nRanks = (size_t)spec->stages[stage].comm->nRanks;
-  if ((size_t)configured > SIZE_MAX / nRanks) return 0;
-  const size_t ringFrames = (size_t)configured * nRanks;
-  if (!output.framed || output.frameStrideBytes == 0 ||
-      output.logicalChunks % nRanks != 0 ||
-      output.logicalChunks <= ringFrames) {
-    return 0;
-  }
-  const size_t chunks = output.logicalChunks;
-  const bool directPermuted =
-      spec->outputLayout == cocclPipelineOutputHierarchicalAllGather &&
-      spec->outputChunkOwner != nullptr &&
-      slice.bytes == context->stageContext.rawChunkBytes &&
-      chunks == (size_t)context->stageContext.nNodes *
-                    (size_t)context->stageContext.ranksPerNode &&
-      chunks > 1;
-  const bool noOutputStaging = directPermuted ||
-      (spec->outputLayout == cocclPipelineOutputContiguous &&
-       !(context->depth > 1 && chunks > 1));
-  return noOutputStaging ? (int)ringFrames : 0;
 }
 
 ncclResult_t buildLogicalPlan(
@@ -465,7 +453,7 @@ ncclResult_t buildLogicalPlan(
   if (context->spec->inputChunks > 1 &&
       (context->depth > 1 || context->stageContext.inputLayout ==
                                  cocclPipelineInputHierarchicalSwizzle)) {
-    NCCLCHECK(addTemp(plan, cocclPipelineTempInputStaging, edge, 0,
+    NCCLCHECK(addTemp(plan, cocclPipelineTempInputStaging, edge,
                       &plan->inputStagingTemp));
   }
 
@@ -481,36 +469,36 @@ ncclResult_t buildLogicalPlan(
       output.framed = true;
       output.frameStrideBytes = output.bytes;
     }
-    const int ringFrames = stageRingFrames(context, slice, stage, output);
-    plan->stageOutputCapacityBytes[stage] = ringFrames > 0
-        ? output.frameStrideBytes * (size_t)ringFrames : output.bytes;
+    // Framed outputs reserve the full slot span the planner used for
+    // frameStrideBytes, so the last frame always fits.
+    if (output.framed && output.frameStrideBytes > 0) {
+      size_t slotSpan = 0;
+      if (!cocclPipelineCheckedMultiply(output.frameStrideBytes,
+                                        output.logicalChunks, &slotSpan) ||
+          output.bytes < slotSpan) {
+        return ncclInvalidArgument;
+      }
+    }
+    plan->stageOutputCapacityBytes[stage] = output.bytes;
     const bool finalStage = stage + 1 == context->spec->stageCount;
-    // A single-slice Decompress can decode each gathered frame directly into
-    // the chunk owning it (runPermutedDecompress), so the staging buffer and
-    // the trailing unpackSlice copy are unnecessary. Keep both for depth > 1,
-    // where each slice only covers part of the output.
-    const bool directPermutedFinal =
-        finalStage &&
-        context->spec->stages[stage].kind == cocclPipelineStageDecompress &&
-        context->spec->outputLayout ==
-            cocclPipelineOutputHierarchicalAllGather &&
-        context->spec->outputChunkOwner != nullptr &&
-        slice.bytes == planning.stageContext.rawChunkBytes &&
-        output.logicalChunks ==
-            (size_t)planning.stageContext.nNodes *
-                (size_t)planning.stageContext.ranksPerNode &&
-        output.logicalChunks > 1;
+    // Permuted multi-chunk outputs stage the single batched decode in
+    // outputStagingTemp and let the trailing Unpack stage scatter all chunks
+    // to their owner positions with one GPU kernel. chunks == 1 needs no
+    // permutation, so a depth-1 final stage decodes straight into the caller's
+    // output without a staging temp.
+    const bool singleChunkFinal =
+        finalStage && context->depth == 1 && output.logicalChunks == 1;
     if (finalStage) {
-      if (!directPermutedFinal &&
+      if (!singleChunkFinal &&
           (context->spec->outputLayout != cocclPipelineOutputContiguous ||
            (context->depth > 1 && output.logicalChunks > 1))) {
         NCCLCHECK(addTemp(plan, cocclPipelineTempOutputStaging,
-                          output, 0, &plan->outputStagingTemp));
+                          output, &plan->outputStagingTemp));
         plan->stageOutputTemp[stage] = plan->outputStagingTemp;
       }
     } else {
       NCCLCHECK(addTemp(plan, outputRole(context->spec->stages[stage].kind),
-                        output, ringFrames, &plan->stageOutputTemp[stage]));
+                        output, &plan->stageOutputTemp[stage]));
     }
     edge = output;
   }
@@ -536,11 +524,16 @@ void mergeLogicalPlan(const cocclPipelinePlan& source,
 
 }  // namespace
 
-ncclResult_t cocclPlanPipelineWorkspace(cocclPipelinePlan* plan, int depth) {
+ncclResult_t cocclPlanPipelineWorkspace(cocclPipelinePlan* plan,
+                                        int ringSlots) {
+  if (ringSlots < 1 || ringSlots > kCocclMaxRingSlots) {
+    return ncclInvalidArgument;
+  }
   cocclPipelinePlan unified = {};
   cocclPipelinePlan split = {};
-  const bool unifiedValid = buildUnifiedWorkspace(*plan, depth, &unified);
-  const bool splitValid = buildSplitWorkspace(*plan, depth, &split);
+  const bool unifiedValid =
+      buildUnifiedWorkspace(*plan, ringSlots, &unified);
+  const bool splitValid = buildSplitWorkspace(*plan, ringSlots, &split);
   if (!unifiedValid && !splitValid) return ncclInvalidArgument;
   *plan = splitValid && (!unifiedValid || split.totalBytes < unified.totalBytes)
       ? split : unified;
@@ -577,6 +570,9 @@ ncclResult_t cocclPipelineUserBuffersRequireSerial(
     case cocclPipelineInPlaceNone:
       break;
     case cocclPipelineInPlaceSameBuffer:
+      // Each slice reads and writes disjoint chunk ranges of the user buffer;
+      // within a slice Pack/Compress run before Unpack/Decompress on the two
+      // streams, so multiple in-place slices are safe to overlap.
       matches = inputChunks == outputChunks && inputBegin == outputBegin;
       break;
     case cocclPipelineInPlaceInputRankChunk:
@@ -609,6 +605,38 @@ ncclResult_t cocclPipelineUserBuffersRequireSerial(
   *requireSerial = !matches;
   return ncclSuccess;
 }
+
+namespace {
+
+int resolveRingSlots(const cocclPipelineSpec* spec, int numSlices) {
+  if (numSlices <= 1) return 1;
+  int slots = 0;
+  if (spec->ringSlots > 0) {
+    slots = spec->ringSlots;
+  } else {
+    slots = cocclGetConfig().pipeline.ringSlots;
+    const char* env = getenv("COCCL_PIPELINE_RING_SLOTS");
+    if (env != nullptr && env[0] != '\0') {
+      char* end = nullptr;
+      errno = 0;
+      const long parsed = strtol(env, &end, 10);
+      if (errno == 0 && end != env && *end == '\0' &&
+          parsed >= kCocclMinPipelineRingSlots &&
+          parsed <= kCocclMaxPipelineRingSlots) {
+        slots = (int)parsed;
+      } else {
+        WARN("COCCL_PIPELINE_RING_SLOTS=%s is invalid; using pipeline config "
+             "ring_slots=%d", env, slots);
+      }
+    }
+  }
+  if (slots < kCocclMinPipelineRingSlots) slots = kCocclMinPipelineRingSlots;
+  if (slots > kCocclMaxPipelineRingSlots) slots = kCocclMaxPipelineRingSlots;
+  if (slots > numSlices) slots = numSlices;
+  return slots;
+}
+
+}  // namespace
 
 ncclResult_t cocclPipelineStageOutputChunks(
     const cocclPipelineStage& stage, size_t inputChunks,
@@ -685,6 +713,7 @@ static ncclResult_t preparePipeline(const cocclPipelineSpec* spec,
   if (spec->rawChunkCount < (size_t)context->depth) {
     context->depth = (int)spec->rawChunkCount;
   }
+  if (context->depth < 1) context->depth = 1;
 
   size_t stageChunks[kCocclPipelineExplicitStages] = {};
   size_t chunks = spec->inputChunks;
@@ -748,6 +777,7 @@ static ncclResult_t preparePipeline(const cocclPipelineSpec* spec,
       context->maxSliceBytes = shape.bytes;
     }
   }
+  context->ringSlots = resolveRingSlots(spec, context->depth);
   context->stageContext.rawSliceCount = context->maxSliceCount;
   context->stageContext.rawSliceBytes = context->maxSliceBytes;
   context->stageContext.rawDatatype = spec->datatype;
@@ -767,6 +797,34 @@ static ncclResult_t preparePipeline(const cocclPipelineSpec* spec,
   context->stageContext.ranksPerNode = 1;
   context->stageContext.inputChunkPosition = spec->inputChunkPosition;
   context->stageContext.outputChunkOwner = spec->outputChunkOwner;
+  context->stageContext.pipelineSpec = spec;
+  context->stageContext.agTransport = spec->agTransport;
+  // Only compressed AllGather legs take part in the wire-slot agreement. A
+  // cross-leg mixed plan (e.g. compressed inter AG followed by a mid-plan
+  // Decompress and a raw intra AG) has one compressed AG leg: the inter leg
+  // must not force an ownerComm-wide MAX that belongs to a shared compressed
+  // slot across multiple AG legs.
+  bool stageEncoded = false;
+  int compressedAllGatherStages = 0;
+  for (int stage = 0; stage < spec->stageCount; ++stage) {
+    switch (spec->stages[stage].kind) {
+      case cocclPipelineStageCompress:
+      case cocclPipelineStageDecompReduceComp:
+        stageEncoded = true;
+        break;
+      case cocclPipelineStageDecompress:
+      case cocclPipelineStageDecompressReduce:
+      case cocclPipelineStageReduceScatter:
+        stageEncoded = false;
+        break;
+      case cocclPipelineStageAllGather:
+        if (stageEncoded) ++compressedAllGatherStages;
+        break;
+      default:
+        break;
+    }
+  }
+  context->stageContext.multiAllGatherStages = compressedAllGatherStages > 1;
   if (context->stageContext.inputLayout ==
           cocclPipelineInputHierarchicalSwizzle ||
       context->stageContext.outputLayout ==
@@ -801,7 +859,7 @@ static ncclResult_t preparePipeline(const cocclPipelineSpec* spec,
           ? 0 : slicePlan.temps[tempIndex].frameStrideBytes;
     }
   }
-  return cocclPlanPipelineWorkspace(&context->plan, context->depth);
+  return cocclPlanPipelineWorkspace(&context->plan, context->ringSlots);
 }
 
 ncclResult_t cocclPreparePipeline(const cocclPipelineSpec* spec,

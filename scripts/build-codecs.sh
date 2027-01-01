@@ -3,6 +3,10 @@
 # headers and copy them into the build's plugin directory.
 #
 #   ./scripts/build-codecs.sh /path/to/coccl-codecs-dcu [/path/to/build] [jobs]
+#
+# Optional environment variables:
+#   ARCH / HIP_ARCH   GPU target architecture (default: local GPU, else gfx936)
+#   CODECS_TARGETS    make targets in CODECS_DIR (default: all; e.g. dietgpu)
 set -euo pipefail
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -25,10 +29,22 @@ if [ ! -d "$ROOT/src/coccl-extend/include/compressor_plugin" ]; then
   exit 1
 fi
 
-echo "==> building codecs from $CODECS"
-make -C "$CODECS" -j"$JOBS" \
+TARGET_ARCH="${HIP_ARCH:-${ARCH:-}}"
+if [ -z "$TARGET_ARCH" ]; then
+  DTK_BIN="${DTK:-/opt/dtk}/bin/rocminfo"
+  if [ -x "$DTK_BIN" ]; then
+    TARGET_ARCH=$("$DTK_BIN" 2>/dev/null | sed -n 's/^ *Name: *\(gfx[0-9a-zA-Z]*\)$/\1/p' | head -1 || true)
+  fi
+  TARGET_ARCH="${TARGET_ARCH:-gfx936}"
+fi
+TARGETS="${CODECS_TARGETS:-all}"
+
+echo "==> building codecs ($TARGETS, arch=$TARGET_ARCH) from $CODECS"
+# shellcheck disable=SC2086
+make -C "$CODECS" -j"$JOBS" $TARGETS \
   COCCL_ROOT="$ROOT/src/coccl-extend" \
   NCCL_INCLUDE="$BUILD/include" \
+  HIP_ARCH="$TARGET_ARCH" \
   BUILD="$BUILD/codecs"
 
 mkdir -p "$BUILD/plugins"

@@ -28,16 +28,16 @@ R-COCCL-das (this repo)                    coccl-codecs-dcu
 |---|---|
 | Hardware | Hygon HCU, gfx936 |
 | Stack | DTK 26.04 (`hipcc`, HIP runtime), CMake ≥ 3.21, C++17, GNU make |
-| RCCL source | Hygon `custom-rccl`, branch `r-coccl-2.22.3`, commit `75036cd` (RCCL 2.22.3) |
+| RCCL source | Hygon `rccl-dtk`, branch `dtk-26.04`, commit `5c890362fee6dedf3a8febc00cc15bbb3a18199e` (RCCL 2.22.3) |
 | Optional | MPI (`mpicc`/`mpirun`) for tests and smoke runs |
 
 This repository keeps the historical name `R-COCCL-das` because it distributes
 an RCCL integration patch and the COCCL runtime, not an RCCL fork.
 
-The exact patch target is the Hygon `custom-rccl` revision recorded in
-[`BASE`](BASE), not just any checkout of RCCL 2.22.3. The recorded public mirror
-currently does not advertise the documented branch. Obtain the matching
-checkout from the maintainers, then set `RCCL_SRC` to its path. See
+The exact patch target is the public `HYGON-AI/rccl-dtk` revision recorded in
+[`BASE`](BASE), not just any checkout of RCCL 2.22.3. Clone
+`https://github.com/HYGON-AI/rccl-dtk` branch `dtk-26.04` (commit
+`5c890362fee6dedf3a8febc00cc15bbb3a18199e`), then set `RCCL_SRC` to its path. See
 [third-party source status](THIRD_PARTY_NOTICES.md) for details.
 
 ---
@@ -77,16 +77,21 @@ Other targets:
 | `make new` (default) | prepare + build RCCL + build codecs (if `CODECS_DIR` found) + stage |
 | `prepare` / `rccl-build` / `stage` / `codecs` | individual steps of `new` |
 | `make tests` | build correctness helpers and standard rccl-tests into `build/tests/` |
+| `make probe` | build `coccl_probe` into `build/bin/` for the tuner |
 | `make check` | validate `build/lib` and `build/plugins` |
+| `make check-compliance` | run the local license and HCU build-output checks |
 | `make smoke` | AllGather correctness through the built runtime |
 | `make package` | copy `build/{lib,plugins,cfg}` into `dist/coccl` |
 | `make calibrate` | build the per-machine calibration tool |
 | `make calibrate-run SWEEP=...` | measure and write `configs/calibrated-<host>-<case>.toml` |
 | `make clean` | remove `build/`, `dist/`, built helpers |
 
-Variables: `RCCL_SRC`, `CODECS_DIR`, `JOBS`, `BUILD_DIR`, `OUT`, `HIP_ARCH`,
-`MPI_HOME` (for `mpicc`/`mpirun` outside `PATH`), and for smoke `TOPO`
-(`1n4r`/`2n8r`), `SIZE`, `ITERS`, `HOSTFILE`, `SMOKE_CFG`.
+Variables: `RCCL_SRC`, `CODECS_DIR`, `ARCH` (single GPU target, default `gfx936`;
+override e.g. `ARCH=gfx938`; ignores multi-arch `AMDGPU_TARGETS`; aliases
+`HIP_ARCH`), `CODECS_TARGETS` (default `all`; set `dietgpu` to skip the ~19 min
+`sdp4bit` build), `JOBS`, `BUILD_DIR`, `OUT`, `MPI_HOME` (for `mpicc`/`mpirun`
+outside `PATH`), and for smoke `TOPO` (`1n4r`/`2n8r`), `SIZE`, `ITERS`,
+`HOSTFILE`, `SMOKE_CFG`.
 Do not use `make legacy`: this line is `make new` (the extend runtime) only;
 the legacy `coccl*` API is not part of this release.
 
@@ -225,6 +230,16 @@ and for cluster/shared-filesystem notes.
 
 ---
 
+## Tuner and probe
+
+`tools/tuner/` is a local incremental policy tuner (pure Python stdlib). It
+probes the built runtime through `coccl_probe`, which `make probe` builds into
+`build/bin/coccl_probe` after `make new`. See
+[`tools/tuner/README.md`](tools/tuner/README.md) for the local DB layout,
+environment variables, and the one-shot `--tune --export-toml` workflow.
+
+---
+
 ## Package and deploy
 
 ```bash
@@ -246,7 +261,7 @@ into `plugins/` (or pass them to `scripts/package.sh build /opt/coccl extra.so`)
 
 | Symptom | Cause / fix |
 |---|---|
-| `prepare.sh: integration patch does not apply` | wrong RCCL tree or base commit; restore a clean `75036cd` checkout |
+| `prepare.sh: integration patch does not apply` | wrong RCCL tree or base commit; restore a clean `dtk-26.04` checkout (`5c890362fee6dedf3a8febc00cc15bbb3a18199e`) |
 | `error: build/... missing; run 'make new' first` | run the build target before tests/check/package |
 | `needs plugins: libdietgpu.so` in smoke | set `CODECS_DIR` and rerun `make new`, or use `SMOKE_CFG=build/cfg/1n4r-native.toml` |
 | `failed to open compressor .../libNAME.so` | plugin not built/copied or `library_path` wrong; remember it is relative to the TOML file |
@@ -269,12 +284,12 @@ make check
 ## Repository layout and docs
 
 ```
-patches/        L1 integration patch against RCCL 2.22.3 (75036cd)
-src/coccl-extend/  L2 runtime (mirror of coccl_dcu@127181b)
+patches/        L1 integration patch against rccl-dtk dtk-26.04 (5c890362)
+src/coccl-extend/  L2 runtime (synced from upstream commit bc60861)
 configs/        reference TOML profiles
-scripts/        prepare / build / stage / check / smoke / package / calibrate
-tests/          agbit, rsdump + vendored standard rccl-tests subset
-tools/          calibrate benchmark/runner/analyzer
+scripts/        prepare / build / stage / check / smoke / package / calibrate / hcu-build-log
+tests/          agbit, rsdump + vendored standard rccl-tests subset + check-compliance.sh
+tools/          calibrate, probe (coccl_probe), tuner
 docs/           ARCHITECTURE.md, CONFIGURATION.md, compressor-abi.md
 ```
 
@@ -290,7 +305,7 @@ algorithms, buffers, version pin), [docs/CONFIGURATION.md](docs/CONFIGURATION.md
 The COCCL audit comparison uses `https://github.com/hpdps-group/coccl.git`,
 branch `coccl_dcu`, commit `03ba23d499f2da29382823b2678091751b9c1437`
 (BSD-3-Clause). This is the comparison baseline, not a confirmed source
-revision for the imported runtime snapshot (`127181b` in [BASE](BASE)) or
+revision for the imported runtime snapshot (`bc60861` in [BASE](BASE)) or
 for the separate RCCL patch base.
 
 Modified by Hygon Information Technology Co., Ltd. See [`NOTICE`](NOTICE)

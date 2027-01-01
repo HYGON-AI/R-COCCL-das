@@ -8,11 +8,13 @@
 
 struct cocclPipelineSpec;
 struct cocclPipelineStage;
+struct cocclCollectiveConfig;
 
 cocclPipelineSpec cocclBuildAllGatherSpec(
     const cocclInfo& info, cocclAlgorithmKind algorithm, void* compressor,
     ncclComm_t gatherComm, ncclComm_t intraComm,
-    cocclPipelineStage* stages);
+    cocclPipelineStage* stages,
+    const cocclCollectiveConfig* config = nullptr);
 
 ncclResult_t cocclExecuteAllGather(const cocclPreparedCall* prepared);
 ncclResult_t cocclExecuteAllToAll(const cocclPreparedCall* prepared);

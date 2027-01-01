@@ -23,6 +23,22 @@ struct cocclInfo {
 ncclResult_t cocclEnqueueCheck(const cocclInfo* info, bool* isEnqueued);
 ncclResult_t cocclReplayNativeCall(const cocclInfo& info);
 
+// RAII guard for the thread-local callerGuardActive flag. Entering the guard
+// marks the current thread as executing COCCL-internal native work so any
+// re-entrant public nccl* call falls through to the native collective instead
+// of being intercepted a second time. The previous state is restored on exit.
+// Copy is disabled so the flag cannot be saved/restored twice by accident.
+class cocclCallerGuardScope {
+ public:
+  cocclCallerGuardScope();
+  ~cocclCallerGuardScope();
+  cocclCallerGuardScope(const cocclCallerGuardScope&) = delete;
+  cocclCallerGuardScope& operator=(const cocclCallerGuardScope&) = delete;
+
+ private:
+  bool previous_;
+};
+
 // Why a call was routed to the native collective instead of the pipeline.
 // P3 (2026-12-06): each (comm, operation, reason) triple warns exactly once so
 // a training run with many small buckets does not flood the log.
@@ -34,6 +50,23 @@ enum cocclFallbackReason {
   cocclFallbackUnavailableAlgorithm,
   cocclFallbackPluginSize,
   cocclFallbackAlgorithmSelection,
+  // M2.2 cocclPlan compiler fallbacks. They identify why a declarative plan
+  // could not be lowered to the existing pipeline stage list; callers replay
+  // the native RCCL collective after seeing one of these.
+  cocclFallbackPlanInvalid,
+  cocclFallbackPlanIllegalTransition,
+  cocclFallbackPlanUnsupportedOperation,
+  cocclFallbackPlanUnsupportedLayout,
+  cocclFallbackPlanUnsupportedShape,
+  cocclFallbackPlanInvalidLeg,
+  cocclFallbackPlanMissingCompressor,
+  cocclFallbackPlanInvalidReduce,
+  cocclFallbackPlanStageOverflow,
+  // Common spelling aliases kept adjacent to the canonical names above.
+  cocclFallbackIllegalStateTransition =
+      cocclFallbackPlanIllegalTransition,
+  cocclFallbackUnsupportedLayout = cocclFallbackPlanUnsupportedLayout,
+  cocclFallbackStageOverflow = cocclFallbackPlanStageOverflow,
   cocclFallbackCount,
 };
 

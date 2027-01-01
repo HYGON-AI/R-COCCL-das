@@ -8,10 +8,25 @@
 #include "debug.h"
 #include "runtime/coccl_runtime.h"
 
+#include <math.h>
 #include <stdlib.h>
+
+#include <atomic>
 
 namespace {
 
+cocclAllGatherTransport stageAgTransport(
+    const cocclPipelineStage& stage, const cocclPipelineSpec* spec,
+    cocclAllGatherTransport fallback) {
+  if (stage.config != nullptr &&
+      (stage.config->agVarlenTransportSet ||
+       stage.config->agVarlenTransport !=
+           cocclAllGatherTransport::FramedP2p)) {
+    return stage.config->agVarlenTransport;
+  }
+  if (spec != nullptr) return spec->agTransport;
+  return fallback;
+}
 bool buffersOverlap(const void* first, size_t firstBytes,
                     const void* second, size_t secondBytes) {
   const uintptr_t firstBegin = reinterpret_cast<uintptr_t>(first);
@@ -21,8 +36,11 @@ bool buffersOverlap(const void* first, size_t firstBytes,
 }
 
 ncclResult_t ensureFrameMetadataCapacity(
-    cocclPipelineFrameResources* resources, size_t frames) {
-  if (resources->metadataCapacity >= frames) return ncclSuccess;
+    cocclPipelineFrameResources* resources, int slot, size_t frames) {
+  if (resources == nullptr || slot < 0 || slot >= kCocclMaxRingSlots) {
+    return ncclInvalidArgument;
+  }
+  if (resources->metadataCapacity[slot] >= frames) return ncclSuccess;
   const size_t bytes =
       frames * sizeof(cocclCompressorFrameMetadata);
   cocclCompressorFrameMetadata* sendMetadata = nullptr;
@@ -37,26 +55,367 @@ ncclResult_t ensureFrameMetadataCapacity(
     (void)cudaFreeHost(sendMetadata);
     return ncclUnhandledCudaError;
   }
-  if (resources->sendMetadata != nullptr) {
-    (void)cudaFreeHost(resources->sendMetadata);
+  if (resources->sendMetadata[slot] != nullptr) {
+    (void)cudaFreeHost(resources->sendMetadata[slot]);
   }
-  if (resources->recvMetadata != nullptr) {
-    (void)cudaFreeHost(resources->recvMetadata);
+  if (resources->recvMetadata[slot] != nullptr) {
+    (void)cudaFreeHost(resources->recvMetadata[slot]);
   }
-  resources->sendMetadata = sendMetadata;
-  resources->recvMetadata = recvMetadata;
-  resources->metadataCapacity = frames;
+  resources->sendMetadata[slot] = sendMetadata;
+  resources->recvMetadata[slot] = recvMetadata;
+  resources->metadataCapacity[slot] = frames;
   return ncclSuccess;
 }
 
 ncclResult_t ensureFrameExchangeCapacity(
-    cocclPipelineFrameResources* resources, size_t count) {
-  if (resources->exchangeCapacity >= count) return ncclSuccess;
-  void* storage =
-      realloc(resources->exchanges, count * sizeof(cocclFrameExchange));
+    cocclPipelineFrameResources* resources, int slot, size_t count) {
+  if (resources == nullptr || slot < 0 || slot >= kCocclMaxRingSlots) {
+    return ncclInvalidArgument;
+  }
+  if (resources->exchangeCapacity[slot] >= count) return ncclSuccess;
+  void* storage = realloc(resources->exchanges[slot],
+                          count * sizeof(cocclFrameExchange));
   if (storage == nullptr) return ncclSystemError;
-  resources->exchanges = static_cast<cocclFrameExchange*>(storage);
-  resources->exchangeCapacity = count;
+  resources->exchanges[slot] = static_cast<cocclFrameExchange*>(storage);
+  resources->exchangeCapacity[slot] = count;
+  return ncclSuccess;
+}
+
+int stageRingSlot(const cocclPipelineStageContext* context) {
+  if (context == nullptr || context->frameResources == nullptr ||
+      context->ringSlot < 0 || context->ringSlot >= kCocclMaxRingSlots) {
+    return -1;
+  }
+  return context->ringSlot;
+}
+
+ncclResult_t synchronizeMetadataCopy(cocclPipelineFrameResources* resources,
+                                     int slot, cudaStream_t stream) {
+  if (resources == nullptr || slot < 0 || slot >= kCocclMaxRingSlots) {
+    return ncclInvalidArgument;
+  }
+  CUDACHECK(cudaEventRecord(resources->evMetaCopy[slot], stream));
+  CUDACHECK(cudaEventSynchronize(resources->evMetaCopy[slot]));
+  return ncclSuccess;
+}
+
+constexpr size_t kLmaxPadAlignment = 32;
+
+bool agBreakerTraceEnabled() {
+  const char* value = getenv("COCCL_PIPELINE_TRACE");
+  return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+std::atomic<uint64_t> agBreakerCount{0};
+
+size_t alignUpLmax(size_t value) {
+  if (value > SIZE_MAX - (kLmaxPadAlignment - 1)) return 0;
+  return (value + (kLmaxPadAlignment - 1)) &
+      ~(kLmaxPadAlignment - 1);
+}
+
+// Configurable breaker (default 0.98): wireSlotBytes >= floor(raw * ratio).
+// Keep the exact M1 integer arithmetic for the default 0.98 threshold.
+bool lmaxBreakerTriggered(size_t wireSlotBytes, size_t rawSliceBytes,
+                          double ratio) {
+  if (rawSliceBytes == 0) return false;
+  if (!(ratio > 0.0) || ratio > 1.0) ratio = 0.98;
+  if (ratio == 0.98) {
+    const size_t twoPercentCeil =
+        rawSliceBytes / 50 + (rawSliceBytes % 50 != 0 ? 1 : 0);
+    const size_t threshold = rawSliceBytes - twoPercentCeil;
+    return wireSlotBytes >= threshold;
+  }
+  const long double threshold =
+      floor((long double)rawSliceBytes * (long double)ratio);
+  return (long double)wireSlotBytes >= threshold;
+}
+
+ncclResult_t ensureLmaxScratch(cocclPipelineFrameResources* resources,
+                               int slot) {
+  if (resources == nullptr || slot < 0 || slot >= kCocclMaxRingSlots) {
+    return ncclInvalidUsage;
+  }
+  if (resources->lmaxScratch[slot] == nullptr) {
+    CUDACHECK(cudaMalloc(
+        reinterpret_cast<void**>(&resources->lmaxScratch[slot]),
+        sizeof(uint64_t)));
+  }
+  if (resources->lmaxHost[slot] == nullptr) {
+    CUDACHECK(cudaHostAlloc(
+        reinterpret_cast<void**>(&resources->lmaxHost[slot]),
+        sizeof(uint64_t), cudaHostAllocPortable));
+  }
+  return ncclSuccess;
+}
+
+ncclResult_t ensureLmaxExpandCapacity(cocclPipelineFrameResources* resources,
+                                      int slot, size_t bytes) {
+  if (resources == nullptr || slot < 0 || slot >= kCocclMaxRingSlots ||
+      bytes == 0) {
+    return ncclInvalidUsage;
+  }
+  if (resources->lmaxExpandCapacityBytes[slot] >= bytes) return ncclSuccess;
+  // Do not drain the stream: retire the old allocation and free it at
+  // communicator teardown after all queued codec work has completed.
+  if (resources->lmaxExpandBuf[slot] != nullptr) {
+    resources->lmaxExpandRetired[slot].push_back(
+        resources->lmaxExpandBuf[slot]);
+    resources->lmaxExpandBuf[slot] = nullptr;
+    resources->lmaxExpandCapacityBytes[slot] = 0;
+  }
+  CUDACHECK(cudaMalloc(
+      reinterpret_cast<void**>(&resources->lmaxExpandBuf[slot]), bytes));
+  resources->lmaxExpandCapacityBytes[slot] = bytes;
+  return ncclSuccess;
+}
+
+ncclResult_t globalLmaxPayload(const cocclPipelineStageContext* context,
+                               uint64_t localMax, uint64_t* globalMax,
+                               const cocclCollectiveConfig* config,
+                               cudaStream_t stream) {
+  const int slot = stageRingSlot(context);
+  if (context->ownerComm == nullptr || slot < 0) {
+    return ncclInvalidUsage;
+  }
+  cocclPipelineFrameResources* resources = context->frameResources;
+  NCCLCHECK(ensureLmaxScratch(resources, slot));
+  uint64_t* scratch = resources->lmaxScratch[slot];
+  uint64_t* result = resources->lmaxHost[slot];
+  NCCLCHECK(cocclCopyHostToDeviceSafeSlot(
+      scratch, &localMax, sizeof(localMax), stream, slot));
+  NCCLCHECK(cocclBackendAllReduce(
+      scratch, scratch, 1, ncclUint64, ncclMax, context->ownerComm, stream,
+      config));
+  NCCLCHECK(cocclCopyDeviceToHostSafeSlot(
+      result, scratch, sizeof(*result), stream, slot));
+  NCCLCHECK(synchronizeMetadataCopy(resources, slot, stream));
+  *globalMax = *result;
+  return ncclSuccess;
+}
+
+ncclResult_t readAgOutputMetadata(
+    const cocclPipelineStageContext* context, const cocclPipelineEdge* edge,
+    const cocclPipelineStageOutput* output, size_t outputFrames,
+    uint64_t* maxPayload, cudaStream_t stream) {
+  const int slot = stageRingSlot(context);
+  if (slot < 0 || output->frameMetadata == nullptr ||
+      edge->frameStrideBytes == 0 || outputFrames == 0 ||
+      outputFrames > SIZE_MAX / sizeof(cocclCompressorFrameMetadata)) {
+    return ncclInvalidUsage;
+  }
+  cocclPipelineFrameResources* resources = context->frameResources;
+  NCCLCHECK(ensureFrameMetadataCapacity(resources, slot, outputFrames));
+  NCCLCHECK(cocclCopyDeviceToHostSafeSlot(
+      resources->recvMetadata[slot], output->frameMetadata,
+      outputFrames * sizeof(cocclCompressorFrameMetadata), stream, slot));
+  NCCLCHECK(synchronizeMetadataCopy(resources, slot, stream));
+  uint64_t maxValue = 0;
+  for (size_t i = 0; i < outputFrames; ++i) {
+    const cocclCompressorFrameMetadata& metadata =
+        resources->recvMetadata[slot][i];
+    if (!cocclFrameMetadataValid(metadata, edge->frameStrideBytes)) {
+      WARN("COCCL lmax_pad_ring invalid frame metadata: idx=%zu payload=%llu "
+           "encoding=%u stride=%zu frames=%zu",
+           i, (unsigned long long)metadata.payloadBytes, metadata.encoding,
+           edge->frameStrideBytes, outputFrames);
+      return ncclInvalidUsage;
+    }
+    if (metadata.payloadBytes > maxValue) maxValue = metadata.payloadBytes;
+  }
+  *maxPayload = maxValue;
+  return ncclSuccess;
+}
+
+ncclResult_t runAllGatherRaw(const cocclPipelineStageContext* context,
+                             const cocclPipelineStage* stage,
+                             cocclPipelineEdge* edge,
+                             const cocclPipelineStageOutput* output,
+                             cudaStream_t stream) {
+  if (stage->comm == nullptr || stage->comm->nRanks <= 0 ||
+      context->rawSliceBytes == 0) {
+    return ncclInvalidUsage;
+  }
+  const size_t ranks = (size_t)stage->comm->nRanks;
+  const void* source = nullptr;
+  size_t inputFrames = 0;
+  if (edge->rawPassthrough) {
+    if (edge->ptr == nullptr || edge->logicalChunks == 0) {
+      return ncclInvalidUsage;
+    }
+    source = edge->ptr;
+    inputFrames = edge->logicalChunks;
+  } else {
+    if (context->pipelineSpec == nullptr ||
+        context->pipelineSpec->inputChunks != 1 ||
+        context->inputLayout != cocclPipelineInputContiguous ||
+        context->rawInputSlice == nullptr) {
+      return ncclInvalidUsage;
+    }
+    source = context->rawInputSlice;
+    inputFrames = 1;
+  }
+  size_t sendBytes = 0;
+  size_t outFrames = 0;
+  size_t outBytes = 0;
+  if (!cocclPipelineCheckedMultiply(
+          inputFrames, context->rawSliceBytes, &sendBytes) ||
+      !cocclPipelineCheckedMultiply(inputFrames, ranks, &outFrames) ||
+      !cocclPipelineCheckedMultiply(sendBytes, ranks, &outBytes) ||
+      outBytes > output->capacityBytes) {
+    return ncclInvalidUsage;
+  }
+  NCCLCHECK(cocclBackendAllGather(
+      source, output->ptr, sendBytes, ncclUint8, stage->comm, stream,
+      stage->config));
+  size_t totalElements = 0;
+  if (!cocclPipelineCheckedMultiply(
+          context->rawSliceCount, outFrames, &totalElements)) {
+    return ncclInvalidUsage;
+  }
+  edge->ptr = output->ptr;
+  edge->bytes = outBytes;
+  edge->totalElements = totalElements;
+  edge->datatype = context->rawDatatype;
+  edge->logicalChunks = outFrames;
+  edge->compressor = nullptr;
+  edge->frameMetadata = nullptr;
+  edge->frameStrideBytes = 0;
+  edge->lmaxWireSlotBytes = context->rawSliceBytes;
+  edge->rawPassthrough = true;
+  return ncclSuccess;
+}
+
+ncclResult_t runAllGatherLmax(const cocclPipelineStageContext* context,
+                              const cocclPipelineStage* stage,
+                              cocclPipelineEdge* edge,
+                              const cocclPipelineStageOutput* output,
+                              cudaStream_t stream) {
+  if (stage->comm == nullptr || stage->comm->nRanks <= 0 ||
+      edge->frameMetadata == nullptr || output->frameMetadata == nullptr ||
+      context->frameResources == nullptr || context->rawSliceBytes == 0) {
+    return ncclInvalidUsage;
+  }
+  const size_t ranks = (size_t)stage->comm->nRanks;
+  size_t outputFrames = 0;
+  size_t metadataBytes = 0;
+  if (!cocclPipelineCheckedMultiply(
+          edge->logicalChunks, ranks, &outputFrames) ||
+      !cocclPipelineCheckedMultiply(
+          edge->logicalChunks, sizeof(cocclCompressorFrameMetadata),
+          &metadataBytes)) {
+    return ncclInvalidUsage;
+  }
+  // Step 1: gather every frame's metadata over the stage comm. On a twoshot
+  // second leg, the first leg already validated all frames and fixed a
+  // globally consistent wire slot, so skip the host read-back/sync here and
+  // keep both AllGather hops in flight asynchronously; the GPU metadata AG
+  // above is stream-ordered before the following decompress stage.
+  NCCLCHECK(cocclBackendAllGather(
+      edge->frameMetadata, output->frameMetadata, metadataBytes, ncclUint8,
+      stage->comm, stream, stage->config));
+
+  size_t wireSlotBytes = 0;
+  if (edge->lmaxWireSlotBytes != 0) {
+    wireSlotBytes = edge->lmaxWireSlotBytes;
+    if (wireSlotBytes > edge->frameStrideBytes) {
+      WARN("COCCL lmax_pad_ring carried wireSlot exceeds frameStride: "
+           "wireSlot=%zu frameStride=%zu",
+           wireSlotBytes, edge->frameStrideBytes);
+      return ncclInvalidUsage;
+    }
+  } else {
+    uint64_t maxPayload = 0;
+    NCCLCHECK(readAgOutputMetadata(
+        context, edge, output, outputFrames, &maxPayload, stream));
+    uint64_t globalMax = maxPayload;
+    // Twoshot (or any multi-AG pipeline): inter AG only sees one lane, so all
+    // ranks must agree on the world max before choosing the shared slot.
+    if (context->multiAllGatherStages) {
+      NCCLCHECK(globalLmaxPayload(context, maxPayload, &globalMax,
+                                  stage->config, stream));
+      if (globalMax < maxPayload) globalMax = maxPayload;
+    }
+    if (globalMax > SIZE_MAX - (kLmaxPadAlignment - 1)) {
+      return ncclInvalidUsage;
+    }
+    wireSlotBytes = alignUpLmax((size_t)globalMax);
+    if (wireSlotBytes == 0) return ncclInvalidUsage;
+    if (wireSlotBytes > edge->frameStrideBytes) {
+      wireSlotBytes = edge->frameStrideBytes;
+    }
+  }
+
+  // Step 2: 0.98 incompressible breaker. All ranks see the same wireSlot and
+  // rawSliceBytes, so they take the same branch.
+  const double breakerRatio = stage->config != nullptr
+      ? stage->config->lmaxBreakerRatio : 0.98;
+  if (edge->lmaxWireSlotBytes == 0 &&
+      lmaxBreakerTriggered(wireSlotBytes, context->rawSliceBytes,
+                           breakerRatio)) {
+    const uint64_t count = agBreakerCount.fetch_add(1) + 1;
+    if (agBreakerTraceEnabled()) {
+      WARN("COCCL lmax_pad_ring breaker raw_passthrough count=%llu "
+           "wireSlot=%zu rawSlice=%zu ranks=%d",
+           (unsigned long long)count, wireSlotBytes, context->rawSliceBytes,
+           stage->comm->nRanks);
+    }
+    size_t rawOutBytes = 0;
+    const bool rawFallbackSafe =
+        context->pipelineSpec != nullptr &&
+        context->pipelineSpec->inputChunks == 1 &&
+        context->inputLayout == cocclPipelineInputContiguous &&
+        context->rawInputSlice != nullptr &&
+        edge->logicalChunks == 1 &&
+        edge->frameStrideBytes >= context->rawSliceBytes &&
+        cocclPipelineCheckedMultiply(
+            context->rawSliceBytes, outputFrames, &rawOutBytes) &&
+        output->capacityBytes >= rawOutBytes;
+    if (rawFallbackSafe) {
+      return runAllGatherRaw(context, stage, edge, output, stream);
+    }
+    // Original input cannot be replayed safely: keep the compressed path but
+    // still only transmit wireSlotBytes (never more than frameStrideBytes);
+    // all-RAW frames have wireSlot >= rawSliceBytes and pass through the
+    // single batched decoder unchanged.
+  }
+  if (edge->lmaxWireSlotBytes == 0 && agBreakerTraceEnabled()) {
+    WARN("COCCL lmax_pad_ring compressed wireSlot=%zu rawSlice=%zu ranks=%d",
+         wireSlotBytes, context->rawSliceBytes, stage->comm->nRanks);
+  }
+
+  // Step 3: zero-copy native multi-ring AllGather of the tightly packed wire
+  // slots. Single local frame is already at offset 0; a later twoshot leg
+  // receives frames packed at wireSlotBytes stride from the previous leg.
+  size_t sendBytes = 0;
+  if (edge->logicalChunks == 1) {
+    sendBytes = wireSlotBytes;
+    if (sendBytes > edge->frameStrideBytes) return ncclInvalidUsage;
+  } else {
+    if (edge->frameStrideBytes != wireSlotBytes ||
+        !cocclPipelineCheckedMultiply(
+            edge->logicalChunks, wireSlotBytes, &sendBytes)) {
+      return ncclInvalidUsage;
+    }
+  }
+  size_t outBytes = 0;
+  if (!cocclPipelineCheckedMultiply(sendBytes, ranks, &outBytes) ||
+      outBytes > output->capacityBytes) {
+    return ncclInvalidUsage;
+  }
+  NCCLCHECK(cocclBackendAllGather(
+      edge->ptr, output->ptr, sendBytes, ncclInt8, stage->comm, stream,
+      stage->config));
+
+  edge->ptr = output->ptr;
+  edge->frameStrideBytes = wireSlotBytes;
+  edge->bytes = outBytes;
+  edge->totalElements = outBytes;
+  edge->logicalChunks = outputFrames;
+  edge->frameMetadata = output->frameMetadata;
+  edge->datatype = ncclInt8;
+  edge->lmaxWireSlotBytes = wireSlotBytes;
+  edge->rawPassthrough = false;
   return ncclSuccess;
 }
 
@@ -65,17 +424,20 @@ ncclResult_t readFrameMetadata(
     const cocclPipelineEdge* edge,
     const cocclPipelineStageOutput* output, size_t outputFrames,
     cudaStream_t stream) {
+  const int slot = stageRingSlot(context);
+  if (slot < 0) return ncclInvalidUsage;
   const size_t capacity = edge->logicalChunks > outputFrames
       ? edge->logicalChunks : outputFrames;
-  NCCLCHECK(ensureFrameMetadataCapacity(
-      context->frameResources, capacity));
-  NCCLCHECK(cocclCopyDeviceToHostSafe(
-      context->frameResources->sendMetadata, edge->frameMetadata,
-      edge->logicalChunks * sizeof(cocclCompressorFrameMetadata), stream));
-  NCCLCHECK(cocclCopyDeviceToHostSafe(
-      context->frameResources->recvMetadata, output->frameMetadata,
-      outputFrames * sizeof(cocclCompressorFrameMetadata), stream));
-  CUDACHECK(cudaStreamSynchronize(stream));
+  cocclPipelineFrameResources* resources = context->frameResources;
+  NCCLCHECK(ensureFrameMetadataCapacity(resources, slot, capacity));
+  NCCLCHECK(cocclCopyDeviceToHostSafeSlot(
+      resources->sendMetadata[slot], edge->frameMetadata,
+      edge->logicalChunks * sizeof(cocclCompressorFrameMetadata), stream,
+      slot));
+  NCCLCHECK(cocclCopyDeviceToHostSafeSlot(
+      resources->recvMetadata[slot], output->frameMetadata,
+      outputFrames * sizeof(cocclCompressorFrameMetadata), stream, slot));
+  NCCLCHECK(synchronizeMetadataCopy(resources, slot, stream));
   return ncclSuccess;
 }
 
@@ -103,8 +465,9 @@ ncclResult_t runCompress(const cocclPipelineStageContext* context,
             ? cocclCompressorFrameRaw
             : cocclCompressorFrameEncoded,
         0};
-    NCCLCHECK(cocclCopyHostToDeviceSafe(
-        output->frameMetadata, &metadata, sizeof(metadata), stream));
+    NCCLCHECK(cocclCopyHostToDeviceSafeSlot(
+        output->frameMetadata, &metadata, sizeof(metadata), stream,
+        context->ringSlot));
     encoded.frameMetadata = output->frameMetadata;
     encoded.frameStrideBytes = output->frameStrideBytes;
   }
@@ -116,6 +479,10 @@ ncclResult_t runCompress(const cocclPipelineStageContext* context,
   edge->compressor = stage->compressor;
   edge->frameMetadata = encoded.frameMetadata;
   edge->frameStrideBytes = encoded.frameStrideBytes;
+  // A fresh compressed edge is not a raw passthrough carried from an earlier
+  // lmax_pad_ring leg, and no slot from a previous compressed edge applies.
+  edge->rawPassthrough = false;
+  edge->lmaxWireSlotBytes = 0;
   return ncclSuccess;
 }
 
@@ -132,7 +499,8 @@ ncclResult_t runAllToAll(const cocclPipelineStageContext* context,
   }
   const size_t sendBytes = edge->bytes / (size_t)stage->comm->nRanks;
   const ncclResult_t nativeResult = cocclBackendAllToAll(
-      edge->ptr, output->ptr, sendBytes, ncclUint8, stage->comm, stream);
+      edge->ptr, output->ptr, sendBytes, ncclUint8, stage->comm, stream,
+      stage->config);
   if (nativeResult != ncclSuccess) {
     WARN("COCCL native a2a failed (no frame metadata): result=%d ranks=%d "
          "edgeBytes=%zu sendBytes=%zu chunks=%zu send=%p recv=%p",
@@ -149,14 +517,26 @@ ncclResult_t runAllGather(const cocclPipelineStageContext* context,
                           cocclPipelineEdge* edge,
                           const cocclPipelineStageOutput* output,
                           cudaStream_t stream) {
+  const cocclAllGatherTransport agTransport = stageAgTransport(
+      *stage, context->pipelineSpec, context->agTransport);
+  if (agTransport == cocclAllGatherTransport::LmaxPadRing) {
+    if (edge->rawPassthrough) {
+      return runAllGatherRaw(context, stage, edge, output, stream);
+    }
+    if (edge->frameMetadata != nullptr &&
+        (edge->logicalChunks == 1 || edge->lmaxWireSlotBytes != 0)) {
+      return runAllGatherLmax(context, stage, edge, output, stream);
+    }
+  }
   if (edge->frameMetadata != nullptr) {
     NCCLCHECK(cocclPreparePipelineFrameExchange(
         context, stage, edge, output, stream));
     return cocclCommitPipelineFrameExchange(
         context, stage, edge, output, stream);
   }
-  NCCLCHECK(cocclBackendAllGather(edge->ptr, output->ptr, edge->bytes, ncclUint8,
-                          stage->comm, stream));
+  NCCLCHECK(cocclBackendAllGather(edge->ptr, output->ptr, edge->bytes,
+                                  ncclUint8, stage->comm, stream,
+                                  stage->config));
   const size_t ranks = (size_t)stage->comm->nRanks;
   edge->ptr = output->ptr;
   edge->bytes *= ranks;
@@ -165,68 +545,111 @@ ncclResult_t runAllGather(const cocclPipelineStageContext* context,
   return ncclSuccess;
 }
 
-// Decodes each gathered frame straight into the chunk owning it. Stacked
-// AllGather stages produce block peer-major order, so chunk i belongs to the
-// global rank recorded in outputChunkOwner; a linear decode would silently
-// misplace data whenever that mapping is not the identity. Restored from the
-// pre-2.27 pipeline: when one slice holds the whole buffer, writing straight
-// into the owner positions removes the staging buffer and the trailing
-// unpackSlice copy (1.0-4.2 ms per call at 64-256 MiB).
-ncclResult_t runPermutedDecompress(const cocclPipelineStageContext* context,
-                                   const cocclPipelineEdge* edge,
-                                   const cocclPipelineStageOutput* output,
-                                   cudaStream_t stream) {
-  const size_t chunks = edge->logicalChunks;
-  const size_t nodes = (size_t)context->nNodes;
-  const size_t ranksPerNode = (size_t)context->ranksPerNode;
-  const int* owners = context->outputChunkOwner;
-  if (nodes == 0 || ranksPerNode == 0 || owners == nullptr ||
-      chunks != nodes * ranksPerNode) {
-    return ncclInvalidArgument;
-  }
-  size_t sourceStride = edge->frameStrideBytes;
-  if (sourceStride == 0) sourceStride = edge->bytes / chunks;
-  const size_t chunkBytes = context->rawSliceBytes;
-  for (size_t chunk = 0; chunk < chunks; ++chunk) {
-    const size_t owner = (size_t)owners[chunk];
-    cocclCompressorView input = {
-        static_cast<char*>(edge->ptr) + chunk * sourceStride,
-        sourceStride, sourceStride, sourceStride, 1, edge->datatype,
-        edge->frameMetadata == nullptr
-            ? nullptr : edge->frameMetadata + chunk,
-        edge->frameStrideBytes};
-    cocclCompressorView decoded = {
-        static_cast<char*>(output->ptr) + owner * chunkBytes,
-        chunkBytes, chunkBytes, context->rawSliceCount, 1,
-        context->rawDatatype, nullptr, 0};
-    NCCLCHECK(ncclDecompress(
-        edge->compressor, input, &decoded, stream,
-        &context->compressorScope));
-  }
-  return ncclSuccess;
-}
-
+// Decodes every gathered frame in one batched ncclDecompress call. Permuted
+// multi-chunk outputs (hierarchical AllGather layouts) are staged in the
+// planner's outputStagingTemp and then scattered into the owner positions of
+// the caller's buffer by the trailing Unpack stage with a single GPU kernel
+// (cocclLaunchUnpackSlice in coccl_pipeline_layout.cu). This keeps one codec
+// launch and one permute launch per slice instead of one ncclDecompress per
+// chunk. A single-chunk output needs no permute: the planner skips staging and
+// this stage decodes straight into the caller's buffer.
 ncclResult_t runDecompress(const cocclPipelineStageContext* context,
                            const cocclPipelineStage*,
                            cocclPipelineEdge* edge,
                            const cocclPipelineStageOutput* output,
                            cudaStream_t stream) {
-  const bool directPermuted =
-      context->outputLayout == cocclPipelineOutputHierarchicalAllGather &&
-      context->outputChunkOwner != nullptr &&
-      context->rawSliceBytes == context->rawChunkBytes &&
-      edge->logicalChunks > 1;
-  if (directPermuted) {
-    NCCLCHECK(runPermutedDecompress(context, edge, output, stream));
-    const size_t chunks = edge->logicalChunks;
+  if (edge->rawPassthrough) {
+    if (context->rawSliceBytes == 0 || edge->logicalChunks == 0 ||
+        edge->ptr == nullptr) {
+      return ncclInvalidUsage;
+    }
+    size_t totalBytes = 0;
+    size_t totalElements = 0;
+    if (!cocclPipelineCheckedMultiply(
+            context->rawSliceBytes, edge->logicalChunks, &totalBytes) ||
+        !cocclPipelineCheckedMultiply(
+            context->rawSliceCount, edge->logicalChunks, &totalElements) ||
+        totalBytes > output->capacityBytes) {
+      return ncclInvalidUsage;
+    }
+    NCCLCHECK(cocclLaunchUnpackSlice(
+        edge->ptr, output->ptr, context->rawSliceBytes,
+        context->rawSliceBytes, edge->logicalChunks,
+        cocclPipelineOutputContiguous, 1, 1, nullptr, stream));
     edge->ptr = output->ptr;
-    edge->bytes = context->rawSliceBytes * chunks;
-    edge->totalElements = context->rawSliceCount * chunks;
+    edge->bytes = totalBytes;
+    edge->totalElements = totalElements;
     edge->datatype = context->rawDatatype;
-    edge->logicalChunks = chunks;
     edge->compressor = nullptr;
     edge->frameMetadata = nullptr;
     edge->frameStrideBytes = 0;
+    edge->lmaxWireSlotBytes = 0;
+    edge->rawPassthrough = false;
+    return ncclSuccess;
+  }
+  size_t totalElements = 0;
+  if (!cocclPipelineCheckedMultiply(context->rawSliceCount,
+                                    edge->logicalChunks, &totalElements)) {
+    return ncclInvalidArgument;
+  }
+  if (edge->frameMetadata != nullptr &&
+      edge->frameStrideBytes < context->rawSliceBytes) {
+    // dietgpu (and framed codecs generally) reject output frameBytes larger
+    // than input frameStrideBytes. lmax_pad_ring deliberately packs wire
+    // frames at the much smaller align32(Lmax payload) stride, so first
+    // expand every frame into a 32B-aligned local stride >= rawSliceBytes
+    // with one GPU kernel, then issue one batched ncclDecompress call.
+    if (edge->compressor == nullptr || context->rawSliceBytes == 0 ||
+        edge->logicalChunks == 0 || edge->ptr == nullptr ||
+        context->frameResources == nullptr ||
+        edge->frameStrideBytes == 0 ||
+        edge->frameStrideBytes > context->rawSliceBytes) {
+      return ncclInvalidUsage;
+    }
+    const size_t decodeStride = alignUpLmax(context->rawSliceBytes);
+    if (decodeStride == 0 || decodeStride < context->rawSliceBytes) {
+      return ncclInvalidUsage;
+    }
+    size_t expandBytes = 0;
+    if (!cocclPipelineCheckedMultiply(
+            edge->logicalChunks, decodeStride, &expandBytes) ||
+        expandBytes == 0) {
+      return ncclInvalidUsage;
+    }
+    const int slot = stageRingSlot(context);
+    if (slot < 0) return ncclInvalidUsage;
+    NCCLCHECK(ensureLmaxExpandCapacity(
+        context->frameResources, slot, expandBytes));
+    unsigned char* expandBuf = context->frameResources->lmaxExpandBuf[slot];
+    NCCLCHECK(cocclLaunchExpandFrames(
+        edge->ptr, edge->frameStrideBytes, expandBuf, decodeStride,
+        edge->frameStrideBytes, edge->logicalChunks, stream));
+    if (agBreakerTraceEnabled()) {
+      WARN("COCCL lmax_pad_ring expand_batched frames=%zu wireSlot=%zu "
+           "decodeStride=%zu rawSlice=%zu",
+           edge->logicalChunks, edge->frameStrideBytes, decodeStride,
+           context->rawSliceBytes);
+    }
+    const cocclCompressorView input = {
+        expandBuf, expandBytes, expandBytes, expandBytes,
+        edge->logicalChunks, edge->datatype, edge->frameMetadata,
+        decodeStride};
+    cocclCompressorView decoded = {
+        output->ptr, output->capacityBytes, 0, totalElements,
+        edge->logicalChunks, context->rawDatatype, nullptr, 0};
+    NCCLCHECK(ncclDecompress(
+        edge->compressor, input, &decoded, stream,
+        &context->compressorScope));
+    edge->ptr = decoded.data;
+    edge->bytes = decoded.bytes;
+    edge->totalElements = decoded.elements;
+    edge->datatype = decoded.datatype;
+    edge->logicalChunks = decoded.chunks;
+    edge->compressor = nullptr;
+    edge->frameMetadata = nullptr;
+    edge->frameStrideBytes = 0;
+    edge->lmaxWireSlotBytes = 0;
+    edge->rawPassthrough = false;
     return ncclSuccess;
   }
   const cocclCompressorView input = {
@@ -234,8 +657,7 @@ ncclResult_t runDecompress(const cocclPipelineStageContext* context,
       edge->logicalChunks, edge->datatype, edge->frameMetadata,
       edge->frameStrideBytes};
   cocclCompressorView decoded = {
-      output->ptr, output->capacityBytes, 0,
-      context->rawSliceCount * edge->logicalChunks,
+      output->ptr, output->capacityBytes, 0, totalElements,
       edge->logicalChunks, context->rawDatatype, nullptr, 0};
   NCCLCHECK(ncclDecompress(
       edge->compressor, input, &decoded, stream, &context->compressorScope));
@@ -247,6 +669,8 @@ ncclResult_t runDecompress(const cocclPipelineStageContext* context,
   edge->compressor = nullptr;
   edge->frameMetadata = nullptr;
   edge->frameStrideBytes = 0;
+  edge->lmaxWireSlotBytes = 0;
+  edge->rawPassthrough = false;
   return ncclSuccess;
 }
 
@@ -281,6 +705,8 @@ ncclResult_t runDecompReduceComp(
   edge->compressor = stage->compressor;
   edge->frameMetadata = encoded.frameMetadata;
   edge->frameStrideBytes = encoded.frameStrideBytes;
+  edge->lmaxWireSlotBytes = 0;
+  edge->rawPassthrough = false;
   return ncclSuccess;
 }
 
@@ -312,6 +738,8 @@ ncclResult_t runDecompressReduce(
   edge->compressor = nullptr;
   edge->frameMetadata = nullptr;
   edge->frameStrideBytes = 0;
+  edge->lmaxWireSlotBytes = 0;
+  edge->rawPassthrough = false;
   return ncclSuccess;
 }
 
@@ -324,7 +752,7 @@ ncclResult_t runReduceScatter(
   const size_t recvcount = context->rawSliceCount * outputChunks;
   NCCLCHECK(cocclBackendReduceScatter(
       edge->ptr, output->ptr, recvcount, context->rawDatatype, ncclSum,
-      stage->comm, stream));
+      stage->comm, stream, stage->config));
   edge->ptr = output->ptr;
   edge->bytes = recvcount * (size_t)ncclTypeSize(context->rawDatatype);
   edge->totalElements = recvcount;
@@ -333,6 +761,8 @@ ncclResult_t runReduceScatter(
   edge->compressor = nullptr;
   edge->frameMetadata = nullptr;
   edge->frameStrideBytes = 0;
+  edge->lmaxWireSlotBytes = 0;
+  edge->rawPassthrough = false;
   return ncclSuccess;
 }
 
@@ -427,7 +857,14 @@ void cocclPipelineApplyReceivedFrame(
 }
 
 bool cocclPipelineStageUsesFrameExchange(
-    const cocclPipelineStage& stage, const cocclPipelineEdge& edge) {
+    const cocclPipelineStage& stage, const cocclPipelineEdge& edge,
+    const cocclPipelineSpec* spec) {
+  const cocclAllGatherTransport agTransport = stageAgTransport(
+      stage, spec, cocclAllGatherTransport::FramedP2p);
+  if (stage.kind == cocclPipelineStageAllGather &&
+      agTransport == cocclAllGatherTransport::LmaxPadRing) {
+    return false;
+  }
   return (edge.frameMetadata != nullptr &&
           (stage.kind == cocclPipelineStageAllToAll ||
            stage.kind == cocclPipelineStageAllGather)) ||
@@ -537,7 +974,7 @@ ncclResult_t cocclPreparePipelineFrameExchange(
       edge->logicalChunks * sizeof(cocclCompressorFrameMetadata);
   return cocclBackendAllGather(
       edge->frameMetadata, output->frameMetadata, metadataBytes,
-      ncclUint8, stage->comm, stream);
+      ncclUint8, stage->comm, stream, stage->config);
 }
 
 ncclResult_t cocclCommitPipelineFrameExchange(
@@ -545,18 +982,21 @@ ncclResult_t cocclCommitPipelineFrameExchange(
     const cocclPipelineStage* stage, cocclPipelineEdge* edge,
     const cocclPipelineStageOutput* output, cudaStream_t stream) {
   size_t outputFrames = edge->logicalChunks;
+  const int slot = stageRingSlot(context);
+  if (slot < 0) return ncclInvalidUsage;
+  cocclPipelineFrameResources* resources = context->frameResources;
   if (stage->kind == cocclPipelineStageSendRecv) {
-    NCCLCHECK(ensureFrameMetadataCapacity(context->frameResources, 1));
+    NCCLCHECK(ensureFrameMetadataCapacity(resources, slot, 1));
     cocclCompressorFrameMetadata* metadata =
         stage->direction == cocclPipelineSend
-        ? context->frameResources->sendMetadata
-        : context->frameResources->recvMetadata;
+        ? resources->sendMetadata[slot]
+        : resources->recvMetadata[slot];
     cocclCompressorFrameMetadata* device =
         stage->direction == cocclPipelineSend
         ? edge->frameMetadata : output->frameMetadata;
-    NCCLCHECK(cocclCopyDeviceToHostSafe(
-        metadata, device, sizeof(*metadata), stream));
-    CUDACHECK(cudaStreamSynchronize(stream));
+    NCCLCHECK(cocclCopyDeviceToHostSafeSlot(
+        metadata, device, sizeof(*metadata), stream, slot));
+    NCCLCHECK(synchronizeMetadataCopy(resources, slot, stream));
     const size_t slotBytes = stage->direction == cocclPipelineSend
         ? edge->frameStrideBytes : output->frameStrideBytes;
     if (!cocclFrameMetadataValid(*metadata, slotBytes)) {
@@ -582,29 +1022,26 @@ ncclResult_t cocclCommitPipelineFrameExchange(
   }
   NCCLCHECK(readFrameMetadata(
       context, edge, output, outputFrames, stream));
-  NCCLCHECK(ensureFrameExchangeCapacity(
-      context->frameResources, outputFrames));
+  NCCLCHECK(ensureFrameExchangeCapacity(resources, slot, outputFrames));
 
   size_t exchangeCount = 0;
   if (stage->kind == cocclPipelineStageAllToAll) {
     NCCLCHECK(cocclBuildAllToAllFrameExchanges(
         edge->ptr, output->ptr, edge->logicalChunks,
         edge->frameStrideBytes, stage->comm, stream,
-        context->frameResources->sendMetadata,
-        context->frameResources->recvMetadata,
-        context->frameResources->exchanges,
-        context->frameResources->exchangeCapacity, &exchangeCount));
+        resources->sendMetadata[slot], resources->recvMetadata[slot],
+        resources->exchanges[slot], resources->exchangeCapacity[slot],
+        &exchangeCount));
   } else {
     NCCLCHECK(cocclBuildAllGatherFrameExchanges(
         edge->ptr, output->ptr, edge->logicalChunks,
         edge->frameStrideBytes, stage->comm, stream,
-        context->frameResources->sendMetadata,
-        context->frameResources->recvMetadata,
-        context->frameResources->exchanges,
-        context->frameResources->exchangeCapacity, &exchangeCount));
+        resources->sendMetadata[slot], resources->recvMetadata[slot],
+        resources->exchanges[slot], resources->exchangeCapacity[slot],
+        &exchangeCount));
   }
   NCCLCHECK(cocclCommitFrameExchange(
-      context->frameResources->exchanges, exchangeCount));
+      resources->exchanges[slot], exchangeCount));
   if (stage->kind == cocclPipelineStageAllGather) {
     edge->bytes *= (size_t)stage->comm->nRanks;
     edge->totalElements *= (size_t)stage->comm->nRanks;
@@ -614,50 +1051,6 @@ ncclResult_t cocclCommitPipelineFrameExchange(
   edge->frameMetadata = output->frameMetadata;
   edge->frameStrideBytes = output->frameStrideBytes;
   return ncclSuccess;
-}
-
-// P2b: the fused ring path reads the full frame metadata once so the per-wave
-// commits can build their exchanges from host memory without re-reading.
-ncclResult_t cocclReadPipelineFrameMetadata(
-    const cocclPipelineStageContext* context,
-    const cocclPipelineStage* stage, const cocclPipelineEdge* edge,
-    const cocclPipelineStageOutput* output, cudaStream_t stream) {
-  if (stage->kind != cocclPipelineStageAllGather ||
-      context->frameResources == nullptr) {
-    return ncclInvalidUsage;
-  }
-  const size_t outputFrames =
-      edge->logicalChunks * (size_t)stage->comm->nRanks;
-  return readFrameMetadata(context, edge, output, outputFrames, stream);
-}
-
-// P2b: commits the payload of one all-gather wave. Callers must have already
-// exchanged and read the frame metadata.
-ncclResult_t cocclCommitPipelineFrameExchangeWave(
-    const cocclPipelineStageContext* context,
-    const cocclPipelineStage* stage, cocclPipelineEdge* edge,
-    const cocclPipelineStageOutput* output, cudaStream_t stream,
-    int ringFrames, int waves, int wave) {
-  if (stage->kind != cocclPipelineStageAllGather || ringFrames <= 0 ||
-      waves <= 0 || wave < 0 || stage->comm == nullptr ||
-      stage->comm->nRanks <= 0 || wave >= (int)edge->logicalChunks ||
-      context->frameResources == nullptr || edge->frameMetadata == nullptr ||
-      output->frameMetadata == nullptr || edge->frameStrideBytes == 0 ||
-      output->frameStrideBytes != edge->frameStrideBytes) {
-    return ncclInvalidUsage;
-  }
-  NCCLCHECK(ensureFrameExchangeCapacity(
-      context->frameResources, (size_t)stage->comm->nRanks));
-  size_t exchangeCount = 0;
-  NCCLCHECK(cocclBuildAllGatherFrameExchangeWave(
-      edge->ptr, output->ptr, edge->logicalChunks, edge->frameStrideBytes,
-      (size_t)ringFrames, (size_t)waves, (size_t)wave, stage->comm, stream,
-      context->frameResources->sendMetadata,
-      context->frameResources->recvMetadata,
-      context->frameResources->exchanges,
-      context->frameResources->exchangeCapacity, &exchangeCount));
-  return cocclCommitFrameExchange(
-      context->frameResources->exchanges, exchangeCount);
 }
 
 ncclResult_t cocclExecutePipelineStage(

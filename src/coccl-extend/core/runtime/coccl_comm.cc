@@ -114,6 +114,23 @@ ncclResult_t cocclCommDestroy(ncclComm_t comm) {
   return destroyHierarchy(hierarchy);
 }
 
+bool cocclCommPeekHierarchicalComms(ncclComm_t comm,
+                                    cocclHierarchicalComms* hierarchy) {
+  if (comm == nullptr || hierarchy == nullptr) return false;
+  pthread_mutex_lock(&commLock);
+  auto found = comms.find(comm);
+  if (found == comms.end() || found->second.intraComm == nullptr) {
+    pthread_mutex_unlock(&commLock);
+    return false;
+  }
+  const cocclHierarchicalCommState& state = found->second;
+  *hierarchy = {comm, state.intraComm, state.interComm, state.nNodes,
+                state.ranksPerNode, state.outputChunkOwner,
+                state.inputChunkPosition};
+  pthread_mutex_unlock(&commLock);
+  return true;
+}
+
 ncclResult_t cocclCommGetHierarchicalComms(
     ncclComm_t comm, cocclHierarchicalComms* hierarchy) {
   pthread_mutex_lock(&commLock);

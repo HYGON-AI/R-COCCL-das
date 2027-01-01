@@ -21,17 +21,19 @@ struct cocclPipelineSliceState {
 
 struct cocclPipelineResources {
   int depth;
-  cudaStream_t streams[kCocclPipelinePhysicalStages];
+  // All NCCL/RCCL communication for this pipeline is submitted to commStream
+  // in globally identical slice/stage order. codecStream carries only local
+  // GPU compute/copies (Pack/Compress/Expand/Decompress/Unpack/local reduce).
+  cudaStream_t commStream;
+  cudaStream_t codecStream;
+  // Per-phase slice completion events retained for the batched SendRecv wave
+  // executor; recorded on commStream (the only physical pipeline stream used
+  // by the batch path) so no concurrent NCCL exists on two streams.
   cudaEvent_t events[kCocclPipelinePhysicalStages]
                     [kCocclPipelineMaxDepth];
   cudaEvent_t inputReady;
-  cudaEvent_t inputRawConsumed[kCocclPipelineRawRingSlots];
-  cudaEvent_t outputRawConsumed[kCocclPipelineRawRingSlots];
-  // P2b frame ring: double-buffered handshakes between the per-wave exchange
-  // and the fused decode. Slot w%2 is reused every other wave; the exchange of
-  // wave w waits for the decode of wave w-1 before overwriting its slots.
-  cudaEvent_t ringExchangeDone[2];
-  cudaEvent_t ringDecodeDone[2];
+  cudaEvent_t inputRawConsumed[kCocclMaxRingSlots];
+  cudaEvent_t outputRawConsumed[kCocclMaxRingSlots];
   cocclPipelineSliceState slices[kCocclPipelineMaxDepth];
   cocclPipelineFrameResources frameResources;
 };
@@ -49,9 +51,9 @@ struct cocclPipelineExecution {
   cocclPipelineResources* resources;
 };
 
-ncclResult_t prepareExecution(
-    const cocclPipelineSpec* spec, int requestedDepth,
-    size_t targetSliceBytes, int maxDepth, cocclPipelineExecution* execution);
+ncclResult_t prepareExecution(const cocclPipelineSpec* spec, int requestedDepth,
+                              size_t targetSliceBytes, int maxDepth,
+                              cocclPipelineExecution* execution);
 ncclResult_t releaseExecution(
     cocclPipelineExecution* execution, cudaStream_t stream);
 
@@ -59,17 +61,19 @@ inline void* tempPtr(const cocclPipelineContext& context,
               const cocclPipelineWorkspace& workspace,
               int slice, int tempIndex) {
   const cocclPipelineTempPlan& temp = context.plan.temps[tempIndex];
+  const int slot = slice % context.ringSlots;
   if (temp.storage == cocclPipelineRawRing) {
     return static_cast<char*>(workspace.rawBase) + temp.offset +
-        (size_t)(slice % kCocclPipelineRawRingSlots) * temp.alignedBytes;
+        (size_t)slot * temp.alignedBytes;
   }
   return static_cast<char*>(workspace.registeredBase) +
-      (size_t)slice * context.plan.registeredSliceBytes + temp.offset;
+      (size_t)slot * context.plan.registeredSliceBytes + temp.offset;
 }
 
 inline cocclPipelineStageContext stageContextForSlice(
     const cocclPipelineContext& context, int slice) {
   cocclPipelineStageContext stageContext = context.stageContext;
+  stageContext.ringSlot = slice % context.ringSlots;
   stageContext.rawSliceCount = context.slices[slice].elementCount;
   stageContext.rawSliceBytes = context.slices[slice].bytes;
   int localChunkIndex = context.spec->ownerComm->rank;
@@ -81,6 +85,9 @@ inline cocclPipelineStageContext stageContextForSlice(
           stageContext.nNodes + localChunkIndex / stageContext.ranksPerNode;
     }
   }
+  stageContext.rawInputSlice =
+      static_cast<const char*>(context.spec->input) +
+      context.slices[slice].byteOffset;
   stageContext.compressorScope = {
       context.spec->ownerComm,
       (int)stageContext.outputLayout, (size_t)slice, (size_t)context.depth,
@@ -101,6 +108,8 @@ inline cocclPipelineEdge inputEdge(const cocclPipelineContext& context,
       nullptr,
       nullptr,
       0,
+      0,
+      false,
   };
 }
 
@@ -114,9 +123,10 @@ inline cocclPipelineStageOutput stageOutput(const cocclPipelineContext& context,
     cocclCompressorFrameMetadata* metadata = nullptr;
     if (temp.frameMetadataBytes != 0) {
       if (temp.frameMetadataSliceOffset != SIZE_MAX) {
+        const int slot = slice % context.ringSlots;
         metadata = reinterpret_cast<cocclCompressorFrameMetadata*>(
             static_cast<char*>(workspace.registeredBase) +
-            (size_t)slice * context.plan.registeredSliceBytes +
+            (size_t)slot * context.plan.registeredSliceBytes +
             temp.frameMetadataSliceOffset);
       } else {
         metadata = reinterpret_cast<cocclCompressorFrameMetadata*>(
@@ -136,7 +146,8 @@ inline cocclPipelineStageOutput stageOutput(const cocclPipelineContext& context,
 
 inline ncclResult_t waitForPhase(cocclPipelineResources* resources, int phase,
                           int previousPhase, int slice) {
-  CUDACHECK(cudaStreamWaitEvent(resources->streams[phase],
+  (void)phase;
+  CUDACHECK(cudaStreamWaitEvent(resources->commStream,
                                 resources->events[previousPhase][slice], 0));
   return ncclSuccess;
 }
@@ -144,7 +155,7 @@ inline ncclResult_t waitForPhase(cocclPipelineResources* resources, int phase,
 inline ncclResult_t recordPhase(cocclPipelineResources* resources, int phase,
                          int slice) {
   CUDACHECK(cudaEventRecord(resources->events[phase][slice],
-                            resources->streams[phase]));
+                            resources->commStream));
   return ncclSuccess;
 }
 

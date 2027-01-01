@@ -126,12 +126,13 @@ double allGatherPipelineCost(
           ? cocclCompressionScope::Inter
           : info.comm->nNodes == 1
               ? cocclCompressionScope::Intra : cocclCompressionScope::Default;
+  const cocclCollectiveConfig config = cocclResolveCollectiveConfig();
   cocclPipelineStage stages[4];
   const cocclPipelineSpec spec = cocclBuildAllGatherSpec(
       info, algorithm, prepared.compressors.get(scope),
       algorithm == cocclAlgorithmAllGatherTwoShot
           ? hierarchy.interComm : gatherComm,
-      hierarchy.intraComm, stages);
+      hierarchy.intraComm, stages, &config);
   return cocclAutotunePipelineLayout(&spec).predictedTimeUs;
 }
 

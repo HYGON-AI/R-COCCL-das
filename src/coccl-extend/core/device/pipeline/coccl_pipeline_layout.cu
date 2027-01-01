@@ -1,11 +1,16 @@
 #include "core/pipeline/coccl_pipeline_layout.h"
 
+#include "checks.h"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 // The layout kernels only use plain kernel launch + cudaGetLastError, so the
 // original CUDA 12.4 floor is unnecessary on HIP.
@@ -113,6 +118,21 @@ __global__ __launch_bounds__(kLayoutThreads) void unpackSliceKernel(
     CopyType* __restrict__ destinationRow = reinterpret_cast<CopyType*>(
         destination + destinationChunk * destinationPitchBytes);
     copyLayoutRow(sourceRow, destinationRow, elementsPerChunk);
+  }
+}
+
+template <typename CopyType>
+__global__ __launch_bounds__(kLayoutThreads) void expandFramesKernel(
+    const unsigned char* __restrict__ source, size_t sourcePitchBytes,
+    unsigned char* __restrict__ destination, size_t destinationPitchBytes,
+    size_t copyBytes, size_t frameCount) {
+  const size_t elementsPerFrame = copyBytes / sizeof(CopyType);
+  for (size_t frame = blockIdx.y; frame < frameCount; frame += gridDim.y) {
+    const CopyType* __restrict__ sourceRow = reinterpret_cast<const CopyType*>(
+        source + frame * sourcePitchBytes);
+    CopyType* __restrict__ destinationRow = reinterpret_cast<CopyType*>(
+        destination + frame * destinationPitchBytes);
+    copyLayoutRow(sourceRow, destinationRow, elementsPerFrame);
   }
 }
 
@@ -246,6 +266,50 @@ size_t layoutVectorBytes(const void* source, size_t sourcePitchBytes,
   return 1;
 }
 
+template <typename CopyType>
+ncclResult_t launchExpandTyped(const void* source, size_t sourcePitchBytes,
+                               void* destination, size_t destinationPitchBytes,
+                               size_t copyBytes, size_t frameCount,
+                               cudaStream_t stream) {
+  expandFramesKernel<CopyType>
+      <<<layoutGrid<CopyType>(copyBytes, frameCount), kLayoutThreads, 0,
+         stream>>>(
+      static_cast<const unsigned char*>(source), sourcePitchBytes,
+      static_cast<unsigned char*>(destination), destinationPitchBytes,
+      copyBytes, frameCount);
+  return cudaGetLastError() == cudaSuccess ? ncclSuccess
+                                           : ncclUnhandledCudaError;
+}
+
+ncclResult_t dispatchExpand(const void* source, size_t sourcePitchBytes,
+                            void* destination, size_t destinationPitchBytes,
+                            size_t copyBytes, size_t frameCount,
+                            cudaStream_t stream) {
+  switch (layoutVectorBytes(source, sourcePitchBytes, destination,
+                            destinationPitchBytes, copyBytes)) {
+    case 16:
+      return launchExpandTyped<uint4>(
+          source, sourcePitchBytes, destination, destinationPitchBytes,
+          copyBytes, frameCount, stream);
+    case 8:
+      return launchExpandTyped<unsigned long long>(
+          source, sourcePitchBytes, destination, destinationPitchBytes,
+          copyBytes, frameCount, stream);
+    case 4:
+      return launchExpandTyped<unsigned int>(
+          source, sourcePitchBytes, destination, destinationPitchBytes,
+          copyBytes, frameCount, stream);
+    case 2:
+      return launchExpandTyped<unsigned short>(
+          source, sourcePitchBytes, destination, destinationPitchBytes,
+          copyBytes, frameCount, stream);
+    default:
+      return launchExpandTyped<unsigned char>(
+          source, sourcePitchBytes, destination, destinationPitchBytes,
+          copyBytes, frameCount, stream);
+  }
+}
+
 }  // namespace
 
 ncclResult_t cocclLaunchPackSlice(const void* source,
@@ -310,6 +374,25 @@ ncclResult_t cocclLaunchUnpackSlice(const void* source, void* destination,
             chunkCount, nNodes, ranksPerNode, chunkOwner, stream);
 }
 
+ncclResult_t cocclLaunchExpandFrames(const void* source,
+                                     size_t sourcePitchBytes,
+                                     void* destination,
+                                     size_t destinationPitchBytes,
+                                     size_t copyBytes, size_t frameCount,
+                                     cudaStream_t stream) {
+  if (source == nullptr || destination == nullptr || copyBytes == 0 ||
+      frameCount == 0 || sourcePitchBytes < copyBytes ||
+      destinationPitchBytes < copyBytes) {
+    return ncclInvalidArgument;
+  }
+  if (frameCount - 1 > SIZE_MAX / sourcePitchBytes ||
+      frameCount - 1 > SIZE_MAX / destinationPitchBytes) {
+    return ncclInvalidArgument;
+  }
+  return dispatchExpand(source, sourcePitchBytes, destination,
+                        destinationPitchBytes, copyBytes, frameCount, stream);
+}
+
 namespace {
 
 __global__ void safeCopyKernel(const unsigned char* source,
@@ -319,74 +402,209 @@ __global__ void safeCopyKernel(const unsigned char* source,
   if (index < bytes) destination[index] = source[index];
 }
 
-// Control transfers only: frame metadata and pipeline plans are a few
-// dozen bytes. A larger request is a mistake and falls back to the plain CE
-// copy (still correct for non-VMM sources).
+// Control transfers only: frame metadata and pipeline plans are small, but
+// the per-slot scratch grows lazily if a caller needs more. Older allocations
+// are retired (not freed) because a queued async transfer may still read the
+// old pointer on the same stream.
 constexpr size_t kSafeCopyScratchBytes = 4096;
+constexpr int kSafeCopyHostBounces = 4;
 
-std::mutex safeCopyMutex;
-std::map<std::pair<int, void*>, unsigned char*> safeCopyScratch;
+struct SafeCopyBounce {
+  unsigned char* host = nullptr;
+  size_t capacity = 0;
+  cudaEvent_t done = nullptr;
+  bool pending = false;
+};
 
-// One bounce buffer per (device, stream). Every transfer through it is
-// enqueued on that stream, so a stream's own transfers are ordered, and no
-// two streams ever share a buffer -- no serialization or extra sync needed.
-unsigned char* scratchForStream(cudaStream_t stream) {
+struct SafeCopySlotState {
+  std::mutex mutex;
+  unsigned char* deviceScratch = nullptr;
+  size_t capacity = 0;
+  SafeCopyBounce bounces[kSafeCopyHostBounces];
+  unsigned nextBounce = 0;
+  std::vector<void*> retired;
+};
+
+struct SafeCopyStreamState {
+  std::unique_ptr<SafeCopySlotState[]> slots;
+  SafeCopyStreamState() : slots(new SafeCopySlotState[kCocclSafeCopyMaxSlots]) {}
+};
+
+std::mutex safeCopyMapMutex;
+// Each (device, stream) owns independent scratch arrays for every ring slot.
+// Slot k and slot k+1 never share a device bounce or pinned host bounce.
+std::map<std::pair<int, void*>, std::unique_ptr<SafeCopyStreamState>>
+    safeCopyStreams;
+
+SafeCopySlotState* slotStateFor(cudaStream_t stream, int slot) {
+  if (slot < 0 || slot >= kCocclSafeCopyMaxSlots) return nullptr;
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess) return nullptr;
-  std::lock_guard<std::mutex> lock(safeCopyMutex);
-  auto key = std::make_pair(device, (void*)stream);
-  auto it = safeCopyScratch.find(key);
-  if (it != safeCopyScratch.end()) return it->second;
-  void* scratch = nullptr;
-  if (cudaMalloc(&scratch, kSafeCopyScratchBytes) != cudaSuccess) {
+  if (cudaGetDevice(&device) != cudaSuccess) {
     cudaGetLastError();
     return nullptr;
   }
-  unsigned char* result = static_cast<unsigned char*>(scratch);
-  safeCopyScratch.emplace(key, result);
-  return result;
+  std::lock_guard<std::mutex> lock(safeCopyMapMutex);
+  auto key = std::make_pair(device, (void*)stream);
+  auto it = safeCopyStreams.find(key);
+  if (it == safeCopyStreams.end()) {
+    std::unique_ptr<SafeCopyStreamState> state(new SafeCopyStreamState());
+    auto inserted = safeCopyStreams.emplace(key, std::move(state));
+    it = inserted.first;
+  }
+  return &it->second->slots[slot];
+}
+
+ncclResult_t ensureScratchCapacity(SafeCopySlotState& state, size_t bytes) {
+  if (state.capacity >= bytes) return ncclSuccess;
+  size_t capacity = kSafeCopyScratchBytes;
+  if (bytes > capacity) capacity = bytes;
+  void* device = nullptr;
+  if (cudaMalloc(&device, capacity) != cudaSuccess) {
+    cudaGetLastError();
+    return ncclUnhandledCudaError;
+  }
+  unsigned char* hosts[kSafeCopyHostBounces] = {};
+  for (int i = 0; i < kSafeCopyHostBounces; ++i) {
+    void* host = nullptr;
+    if (cudaHostAlloc(&host, capacity, cudaHostAllocPortable) !=
+        cudaSuccess) {
+      cudaGetLastError();
+      for (int j = 0; j < i; ++j) (void)cudaFreeHost(hosts[j]);
+      (void)cudaFree(device);
+      return ncclUnhandledCudaError;
+    }
+    hosts[i] = static_cast<unsigned char*>(host);
+  }
+  if (state.deviceScratch != nullptr) state.retired.push_back(state.deviceScratch);
+  for (int i = 0; i < kSafeCopyHostBounces; ++i) {
+    if (state.bounces[i].host != nullptr) {
+      state.retired.push_back(state.bounces[i].host);
+    }
+    state.bounces[i].host = hosts[i];
+    state.bounces[i].capacity = capacity;
+  }
+  state.deviceScratch = static_cast<unsigned char*>(device);
+  state.capacity = capacity;
+  return ncclSuccess;
+}
+
+ncclResult_t acquireBounce(SafeCopySlotState& state, SafeCopyBounce** out) {
+  SafeCopyBounce& bounce =
+      state.bounces[state.nextBounce++ % kSafeCopyHostBounces];
+  if (bounce.done == nullptr) {
+    if (cudaEventCreateWithFlags(&bounce.done, cudaEventDisableTiming) !=
+        cudaSuccess) {
+      cudaGetLastError();
+      return ncclUnhandledCudaError;
+    }
+  } else if (bounce.pending) {
+    if (cudaEventSynchronize(bounce.done) != cudaSuccess) {
+      cudaGetLastError();
+      return ncclUnhandledCudaError;
+    }
+    bounce.pending = false;
+  }
+  *out = &bounce;
+  return ncclSuccess;
+}
+
+bool isPinnedHostMemory(const void* host) {
+  cudaPointerAttributes attributes = {};
+  if (cudaPointerGetAttributes(&attributes, host) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  return attributes.type == cudaMemoryTypeHost;
+}
+
+ncclResult_t launchSafeCopyKernel(const void* source, void* destination,
+                                  size_t bytes, cudaStream_t stream) {
+  const unsigned int blocks = (unsigned int)((bytes + 255) / 256);
+  safeCopyKernel<<<blocks, 256, 0, stream>>>(
+      static_cast<const unsigned char*>(source),
+      static_cast<unsigned char*>(destination), bytes);
+  return cudaGetLastError() == cudaSuccess ? ncclSuccess
+                                           : ncclUnhandledCudaError;
 }
 
 }  // namespace
 
-ncclResult_t cocclCopyDeviceToHostSafe(void* host, const void* device,
-                                       size_t bytes, cudaStream_t stream) {
+ncclResult_t cocclCopyDeviceToHostSafeSlot(void* host, const void* device,
+                                           size_t bytes, cudaStream_t stream,
+                                           int slot) {
   if (host == nullptr || device == nullptr) return ncclInvalidArgument;
   if (bytes == 0) return ncclSuccess;
-  if (bytes > kSafeCopyScratchBytes) {
-    return cudaMemcpyAsync(host, device, bytes, cudaMemcpyDeviceToHost,
-                           stream) == cudaSuccess
-        ? ncclSuccess : ncclUnhandledCudaError;
+  SafeCopySlotState* state = slotStateFor(stream, slot);
+  if (state == nullptr) return ncclInvalidArgument;
+  std::lock_guard<std::mutex> lock(state->mutex);
+  NCCLCHECK(ensureScratchCapacity(*state, bytes));
+  NCCLCHECK(launchSafeCopyKernel(device, state->deviceScratch, bytes,
+                                 stream));
+  if (isPinnedHostMemory(host)) {
+    // Pinned destination: the async D2H is genuinely non-blocking.
+    if (cudaMemcpyAsync(host, state->deviceScratch, bytes,
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+      return ncclUnhandledCudaError;
+    }
+    return ncclSuccess;
   }
-  unsigned char* scratch = scratchForStream(stream);
-  if (scratch == nullptr) return ncclUnhandledCudaError;
-  const unsigned int blocks = (unsigned int)((bytes + 255) / 256);
-  safeCopyKernel<<<blocks, 256, 0, stream>>>(
-      static_cast<const unsigned char*>(device), scratch, bytes);
-  if (cudaGetLastError() != cudaSuccess) return ncclUnhandledCudaError;
-  return cudaMemcpyAsync(host, scratch, bytes, cudaMemcpyDeviceToHost,
-                         stream) == cudaSuccess
-      ? ncclSuccess : ncclUnhandledCudaError;
+  // Pageable destination: bounce through this slot's pinned host buffer so
+  // cudaMemcpyAsync never falls back to a synchronous pageable copy.
+  SafeCopyBounce* bounce = nullptr;
+  NCCLCHECK(acquireBounce(*state, &bounce));
+  if (cudaMemcpyAsync(bounce->host, state->deviceScratch, bytes,
+                      cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+    return ncclUnhandledCudaError;
+  }
+  if (cudaEventRecord(bounce->done, stream) != cudaSuccess) {
+    return ncclUnhandledCudaError;
+  }
+  bounce->pending = true;
+  if (cudaEventSynchronize(bounce->done) != cudaSuccess) {
+    return ncclUnhandledCudaError;
+  }
+  bounce->pending = false;
+  std::memcpy(host, bounce->host, bytes);
+  return ncclSuccess;
+}
+
+ncclResult_t cocclCopyHostToDeviceSafeSlot(void* device, const void* host,
+                                           size_t bytes, cudaStream_t stream,
+                                           int slot) {
+  if (device == nullptr || host == nullptr) return ncclInvalidArgument;
+  if (bytes == 0) return ncclSuccess;
+  SafeCopySlotState* state = slotStateFor(stream, slot);
+  if (state == nullptr) return ncclInvalidArgument;
+  std::lock_guard<std::mutex> lock(state->mutex);
+  NCCLCHECK(ensureScratchCapacity(*state, bytes));
+  if (isPinnedHostMemory(host)) {
+    if (cudaMemcpyAsync(state->deviceScratch, host, bytes,
+                        cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+      return ncclUnhandledCudaError;
+    }
+    return launchSafeCopyKernel(state->deviceScratch, device, bytes, stream);
+  }
+  // Pageable source: CPU-copy into this slot's pinned bounce, then DMA.
+  SafeCopyBounce* bounce = nullptr;
+  NCCLCHECK(acquireBounce(*state, &bounce));
+  std::memcpy(bounce->host, host, bytes);
+  if (cudaMemcpyAsync(state->deviceScratch, bounce->host, bytes,
+                      cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+    return ncclUnhandledCudaError;
+  }
+  if (cudaEventRecord(bounce->done, stream) != cudaSuccess) {
+    return ncclUnhandledCudaError;
+  }
+  bounce->pending = true;
+  return launchSafeCopyKernel(state->deviceScratch, device, bytes, stream);
+}
+
+ncclResult_t cocclCopyDeviceToHostSafe(void* host, const void* device,
+                                       size_t bytes, cudaStream_t stream) {
+  return cocclCopyDeviceToHostSafeSlot(host, device, bytes, stream, 0);
 }
 
 ncclResult_t cocclCopyHostToDeviceSafe(void* device, const void* host,
                                        size_t bytes, cudaStream_t stream) {
-  if (device == nullptr || host == nullptr) return ncclInvalidArgument;
-  if (bytes == 0) return ncclSuccess;
-  if (bytes > kSafeCopyScratchBytes) {
-    return cudaMemcpyAsync(device, host, bytes, cudaMemcpyHostToDevice,
-                           stream) == cudaSuccess
-        ? ncclSuccess : ncclUnhandledCudaError;
-  }
-  unsigned char* scratch = scratchForStream(stream);
-  if (scratch == nullptr) return ncclUnhandledCudaError;
-  if (cudaMemcpyAsync(scratch, host, bytes, cudaMemcpyHostToDevice,
-                      stream) != cudaSuccess) {
-    return ncclUnhandledCudaError;
-  }
-  const unsigned int blocks = (unsigned int)((bytes + 255) / 256);
-  safeCopyKernel<<<blocks, 256, 0, stream>>>(
-      scratch, static_cast<unsigned char*>(device), bytes);
-  return cudaGetLastError() == cudaSuccess ? ncclSuccess
-                                           : ncclUnhandledCudaError;
+  return cocclCopyHostToDeviceSafeSlot(device, host, bytes, stream, 0);
 }

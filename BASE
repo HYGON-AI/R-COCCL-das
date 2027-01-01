@@ -1,7 +1,7 @@
 # Base tree this release targets. scripts/prepare.sh reads this file.
-RCCL_REPO=http://developer.sourcefind.cn/codes/OpenDAS/custom-rccl.git
-RCCL_BRANCH=r-coccl-2.22.3
-RCCL_COMMIT=75036cd
+RCCL_REPO=https://github.com/HYGON-AI/rccl-dtk.git
+RCCL_BRANCH=dtk-26.04
+RCCL_COMMIT=5c890362fee6dedf3a8febc00cc15bbb3a18199e
 RCCL_VERSION=2.22.3
 COCCL_ABI=9
-COCCL_SOURCE_COMMIT=127181b
+COCCL_SOURCE_COMMIT=bc60861999eef4d07eee9cc22748f256dd17a6c0

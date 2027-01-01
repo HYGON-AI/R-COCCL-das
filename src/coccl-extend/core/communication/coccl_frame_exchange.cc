@@ -128,53 +128,6 @@ ncclResult_t cocclBuildAllGatherFrameExchanges(
   return ncclSuccess;
 }
 
-ncclResult_t cocclBuildAllGatherFrameExchangeWave(
-    const void* sendBase, void* recvBase, size_t localFrames,
-    size_t frameStrideBytes, size_t ringFrames, size_t waves, size_t wave,
-    ncclComm_t comm, cudaStream_t stream,
-    const cocclCompressorFrameMetadata* sendMetadata,
-    const cocclCompressorFrameMetadata* recvMetadata,
-    cocclFrameExchange* exchanges, size_t exchangeCapacity,
-    size_t* exchangeCount) {
-  const int nRanks = comm->nRanks;
-  if (nRanks <= 0 || localFrames == 0 || frameStrideBytes == 0 || waves == 0 ||
-      wave >= localFrames || sendMetadata == nullptr ||
-      recvMetadata == nullptr || exchanges == nullptr ||
-      (size_t)nRanks > SIZE_MAX / waves ||
-      ringFrames != (size_t)nRanks * waves ||
-      exchangeCapacity < (size_t)nRanks) {
-    return ncclInvalidArgument;
-  }
-  *exchangeCount = 0;
-  const size_t slotBase = (wave % waves) * (size_t)nRanks;
-  for (int peer = 0; peer < nRanks; ++peer) {
-    const size_t recvIndex = (size_t)peer * localFrames + wave;
-    const size_t sendFrame = wave;
-    const cocclCompressorFrameMetadata& send = sendMetadata[sendFrame];
-    const cocclCompressorFrameMetadata& recv = recvMetadata[recvIndex];
-    const void* sendSlot = nullptr;
-    void* recvSlot = nullptr;
-    if (!cocclFrameMetadataValid(send, frameStrideBytes) ||
-        !cocclFrameMetadataValid(recv, frameStrideBytes) ||
-        !frameSlot(sendBase, sendFrame, frameStrideBytes, &sendSlot) ||
-        !frameSlot(recvBase, slotBase + (size_t)peer, frameStrideBytes,
-                   &recvSlot)) {
-      WARN("COCCL ag ring frame metadata invalid: idx=%zu peer=%d "
-           "wave=%zu waves=%zu send=%llu/%u recv=%llu/%u stride=%zu "
-           "frames=%zu ring=%zu sendBase=%p recvBase=%p",
-           recvIndex, peer, wave, waves, (unsigned long long)send.payloadBytes,
-           send.encoding, (unsigned long long)recv.payloadBytes,
-           recv.encoding, frameStrideBytes, localFrames, ringFrames,
-           sendBase, recvBase);
-      return ncclInvalidUsage;
-    }
-    exchanges[(*exchangeCount)++] = {
-        peer, sendSlot, recvSlot, (size_t)send.payloadBytes,
-        (size_t)recv.payloadBytes, frameStrideBytes, comm, stream};
-  }
-  return ncclSuccess;
-}
-
 ncclResult_t cocclCommitFrameExchange(
     const cocclFrameExchange* exchanges, size_t count) {
   if (exchanges == nullptr || count == 0) return ncclInvalidArgument;

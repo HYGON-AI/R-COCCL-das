@@ -5,6 +5,7 @@
 #include "core/config/coccl_config.h"
 #include "comm.h"
 #include "core/compression/compress.h"
+#include "core/compression/coccl_compressor_runtime.h"
 #include "core/compression/reduce_extend.h"
 #include "debug.h"
 
@@ -56,6 +57,128 @@ double median(std::vector<double> values) {
     result = (result + values[middle - 1]) * 0.5;
   }
   return result;
+}
+
+// Deterministic gradient-like test pattern. Same stateless hash and scale as
+// tools/calibrate/calibrate.cc's fillValue(): concentrated exponents around
+// zero (about +/-0.64) with full mantissa entropy per sample, so the measured
+// compression ratio reflects realistic training tensors instead of a constant
+// memset.fill(). bf16 keeps the calibrated float's exponent and top mantissa
+// bits; integer dtypes use the hash word directly.
+__device__ inline uint32_t profileMix32(uint32_t x) {
+  x += 0x9e3779b9u;
+  x ^= x >> 16;
+  x *= 0x7feb352du;
+  x ^= x >> 15;
+  x *= 0x846ca68bu;
+  x ^= x >> 16;
+  return x;
+}
+
+__device__ inline uint32_t profilePatternWord(int rank, size_t index) {
+  return profileMix32(
+      profileMix32((uint32_t)rank + 0x12345u) ^ (uint32_t)index);
+}
+
+__global__ void fillProfilePatternKernel(
+    uint8_t* dst, size_t elements, int rank, int elementBytes, bool floating) {
+  const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+  for (size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+       i < elements; i += stride) {
+    const uint32_t word = profilePatternWord(rank, i);
+    if (floating && elementBytes == 4) {
+      reinterpret_cast<float*>(dst)[i] =
+          (float)((int32_t)word) * 3.0e-10f;
+    } else if (floating && elementBytes == 2) {
+      union {
+        float f;
+        uint32_t u;
+      } bits;
+      bits.f = (float)((int32_t)word) * 3.0e-10f;
+      reinterpret_cast<uint16_t*>(dst)[i] = (uint16_t)(bits.u >> 16);
+    } else if (elementBytes == 4) {
+      reinterpret_cast<uint32_t*>(dst)[i] = word;
+    } else if (elementBytes == 8) {
+      const uint32_t high = profilePatternWord(rank, 2 * i + 1);
+      reinterpret_cast<uint64_t*>(dst)[i] =
+          ((uint64_t)high << 32) | (uint64_t)word;
+    } else {
+      dst[i] = (uint8_t)(word >> 24);
+    }
+  }
+}
+
+bool fillProfilePatternAsync(void* buffer, size_t bytes,
+                             ncclDataType_t datatype, int rank,
+                             cudaStream_t stream) {
+  if (bytes == 0) return true;
+  const int typeBytes = ncclTypeSize(datatype);
+  if (typeBytes <= 0) return false;
+  const size_t elementBytes = (size_t)typeBytes;
+  if (bytes % elementBytes != 0) return false;
+  const size_t elements = bytes / elementBytes;
+  if (elements == 0) return true;
+  constexpr int kThreads = 256;
+  constexpr size_t kMaxBlocks = 1024;
+  size_t blocks = (elements + kThreads - 1) / kThreads;
+  if (blocks > kMaxBlocks) blocks = kMaxBlocks;
+  const bool floating =
+      datatype == ncclFloat32 || datatype == ncclBfloat16;
+  fillProfilePatternKernel<<<(unsigned int)blocks, kThreads, 0, stream>>>(
+      static_cast<uint8_t*>(buffer), elements, rank, (int)elementBytes,
+      floating);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+struct cocclProfileSampleLayout {
+  size_t strideBytes = 0;
+  size_t capacityBytes = 0;
+};
+
+// Per-frame slot stride and buffer capacity for one sample. Framed codecs
+// size every frame slot with encodedSizeBound(chunks = 1); the plugin's bound
+// already encodes the codec's slot alignment (16B float archives / 32B ANS
+// headers), and rounding the stride up to 32B keeps capacity = stride * 1 in
+// lockstep. Non-framed codecs keep the raw sample capacity, widened if their
+// encoded bound is larger.
+bool buildProfileLayouts(void* compressor, ncclDataType_t datatype,
+                         const std::vector<size_t>& sampleSizes, bool framed,
+                         std::vector<cocclProfileSampleLayout>* layouts,
+                         size_t* compressedCapacity) {
+  const int typeBytes = ncclTypeSize(datatype);
+  if (typeBytes <= 0 || sampleSizes.empty()) return false;
+  const size_t elementBytes = (size_t)typeBytes;
+  layouts->assign(sampleSizes.size(), {});
+  size_t capacity = framed ? 0 : sampleSizes.back();
+  for (size_t i = 0; i < sampleSizes.size(); ++i) {
+    const size_t bytes = sampleSizes[i];
+    if (bytes == 0 || bytes % elementBytes != 0) return false;
+    const size_t elements = bytes / elementBytes;
+    if (elements == 0) return false;
+    size_t bound = 0;
+    if (cocclGetCompressorEncodedSizeBound(
+            compressor, cocclCompressorOperationCompress, elements, 1,
+            datatype, &bound) != ncclSuccess ||
+        bound == 0) {
+      if (framed) return false;
+      continue;
+    }
+    if (framed) {
+      // A frame slot must hold at least the raw frame, and the 32-byte slot
+      // alignment required by the framed codecs must never shrink it.
+      if (bound < bytes) bound = bytes;
+      if (bound > SIZE_MAX - 31u) return false;
+      const size_t stride = (bound + 31u) & ~(size_t)31u;
+      (*layouts)[i].strideBytes = stride;
+      (*layouts)[i].capacityBytes = stride;
+      if (stride > capacity) capacity = stride;
+    } else {
+      if (bound > capacity) capacity = bound;
+      (*layouts)[i].capacityBytes = sampleSizes.back();
+    }
+  }
+  *compressedCapacity = capacity;
+  return capacity != 0;
 }
 
 uint32_t localProfileNeeds() {
@@ -171,14 +294,14 @@ bool runCompressorIteration(
     void* compressedBuffer, size_t bytes, size_t compressedCapacity,
     ncclDataType_t datatype,
     cudaStream_t stream, cudaEvent_t encoded,
-    cocclCompressorFrameMetadata* frameMetadata,
+    cocclCompressorFrameMetadata* frameMetadata, size_t frameStrideBytes,
     size_t* compressedBytes) {
   const size_t elements = bytes / ncclTypeSize(datatype);
   const cocclCompressorView input = {
       rawBuffer, bytes, bytes, elements, 1, datatype, nullptr, 0};
   cocclCompressorView compressed = {
       compressedBuffer, compressedCapacity, 0, 0, 1, ncclInt8,
-      frameMetadata, frameMetadata == nullptr ? 0 : bytes};
+      frameMetadata, frameMetadata == nullptr ? 0 : frameStrideBytes};
   if (ncclCompress(
           compressor, input, &compressed, comm->rank, stream) != ncclSuccess) {
     return false;
@@ -187,7 +310,21 @@ bool runCompressorIteration(
     return false;
   }
   *compressedBytes = compressed.bytes;
-  if (*compressedBytes == 0 || *compressedBytes > bytes) return false;
+  if (frameMetadata == nullptr) {
+    if (*compressedBytes == 0 || *compressedBytes > bytes) return false;
+  } else {
+    // Framed output bytes are the slot span (stride * chunks), not the wire
+    // payload: commitFrames reports the bounded slot size which may exceed
+    // the raw sample bytes once the codec's slot padding is included. The
+    // actual payload comes from the frame metadata validated below.
+    if (compressed.frameStrideBytes != frameStrideBytes ||
+        frameStrideBytes < bytes || compressed.chunks == 0 ||
+        compressed.chunks > SIZE_MAX / frameStrideBytes ||
+        compressed.bytes != frameStrideBytes * compressed.chunks ||
+        compressed.bytes > compressedCapacity) {
+      return false;
+    }
+  }
 
   const cocclCompressorView compressedInput = {
       compressed.data, compressed.bytes, compressed.bytes,
@@ -262,6 +399,8 @@ ncclResult_t profileCompressor(
   std::vector<cocclAutotuneProfilePoint> drPoints;
   std::vector<double> ratios;
   bool framed = false;
+  std::vector<cocclProfileSampleLayout> layouts;
+  size_t compressedCapacity = 0;
   const cocclAutotuneConfig& config = cocclGetConfig().autotune;
   // Codec work is local. Rank 0 measures it and aggregateObservation makes
   // the same samples available to every rank before fitting the model.
@@ -273,11 +412,18 @@ ncclResult_t profileCompressor(
       profileReductions && !framed && cocclCompressorSupports(
           compressor, cocclCompressorCapabilityDecompressReduceCompress);
 
+  // Every rank derives the same layouts (sample sizes are collective); on
+  // failure leave the model invalid so publishCompressorModel reports it.
+  if (!buildProfileLayouts(compressor, datatype, sampleSizes, framed,
+                           &layouts, &compressedCapacity)) {
+    return ncclSuccess;
+  }
+
   if (active) {
     CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
     CUDACHECKGOTO(cudaMalloc(&rawBuffer, sampleSizes.back()), ret, fail);
     CUDACHECKGOTO(
-        cudaMalloc(&compressedBuffer, sampleSizes.back()), ret, fail);
+        cudaMalloc(&compressedBuffer, compressedCapacity), ret, fail);
     if (profileReductions && !framed) {
       CUDACHECKGOTO(
           cudaMalloc(&reductionBuffer,
@@ -302,39 +448,22 @@ ncclResult_t profileCompressor(
     CUDACHECKGOTO(cudaEventCreate(&stop), ret, fail);
   }
 
-  for (size_t bytes : sampleSizes) {
+  for (size_t sample = 0; sample < sampleSizes.size(); ++sample) {
+    const size_t bytes = sampleSizes[sample];
+    const cocclProfileSampleLayout layout = layouts[sample];
     cocclProfileObservation local = {};
     local.active = active ? 1u : 0u;
     bool valid = active;
     size_t compressedBytes = 0;
     if (active) {
-      if (framed) {
-        constexpr size_t kSymbols = 64;
-        constexpr size_t kRowBytes = 256;
-        constexpr size_t kPeriodBytes = kSymbols * kRowBytes;
-        const size_t periods = bytes / kPeriodBytes;
-        for (size_t symbol = 0; symbol < kSymbols; ++symbol) {
-          valid = valid && cudaMemset2DAsync(
-              static_cast<char*>(rawBuffer) + symbol * kRowBytes,
-              kPeriodBytes, (int)symbol, kRowBytes, periods, stream) ==
-              cudaSuccess;
-        }
-        const size_t tailBytes = bytes % kPeriodBytes;
-        if (tailBytes != 0) {
-          valid = valid && cudaMemsetAsync(
-              static_cast<char*>(rawBuffer) + bytes - tailBytes, 0x3f,
-              tailBytes, stream) == cudaSuccess;
-        }
-      } else {
-        valid = cudaMemsetAsync(rawBuffer, 0x3f, bytes, stream) ==
-            cudaSuccess;
-      }
+      valid = fillProfilePatternAsync(
+          rawBuffer, bytes, datatype, comm->rank, stream);
     }
     for (int i = 0; i < config.warmup && valid; ++i) {
       valid = runCompressorIteration(
           comm, compressor, rawBuffer, compressedBuffer, bytes,
-          sampleSizes.back(), datatype, stream, nullptr,
-          deviceFrameMetadata, &compressedBytes);
+          compressedCapacity, datatype, stream, nullptr,
+          deviceFrameMetadata, layout.strideBytes, &compressedBytes);
     }
     if (valid) valid = cudaStreamSynchronize(stream) == cudaSuccess;
 
@@ -345,8 +474,8 @@ ncclResult_t profileCompressor(
       valid = cudaEventRecord(start, stream) == cudaSuccess &&
           runCompressorIteration(
               comm, compressor, rawBuffer, compressedBuffer, bytes,
-              sampleSizes.back(), datatype, stream, encoded,
-              deviceFrameMetadata,
+              compressedCapacity, datatype, stream, encoded,
+              deviceFrameMetadata, layout.strideBytes,
               &compressedBytes) &&
           cudaEventRecord(stop, stream) == cudaSuccess &&
           cudaEventSynchronize(stop) == cudaSuccess;
@@ -410,7 +539,8 @@ ncclResult_t profileCompressor(
             compressedBuffer, bytes, 0, 0, (size_t)comm->nRanks,
             ncclInt8, nullptr, 0};
         bool drValid = elements % (size_t)comm->nRanks == 0 &&
-            cudaMemsetAsync(rawBuffer, 0x3f, bytes, stream) == cudaSuccess &&
+            fillProfilePatternAsync(rawBuffer, bytes, datatype, comm->rank,
+                                    stream) &&
             ncclCompress(
                 compressor, input, &compressed, comm->rank, stream) ==
                 ncclSuccess &&
@@ -470,7 +600,8 @@ ncclResult_t profileCompressor(
             compressedBuffer, bytes, 0, 0, (size_t)comm->nRanks,
             ncclInt8, nullptr, 0};
         bool drcValid = elements % (size_t)comm->nRanks == 0 &&
-            cudaMemsetAsync(rawBuffer, 0x3f, bytes, stream) == cudaSuccess &&
+            fillProfilePatternAsync(rawBuffer, bytes, datatype, comm->rank,
+                                    stream) &&
             ncclCompress(
                 compressor, input, &compressed, comm->rank, stream) ==
                 ncclSuccess &&

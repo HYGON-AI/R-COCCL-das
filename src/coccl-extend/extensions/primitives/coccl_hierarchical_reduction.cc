@@ -15,7 +15,7 @@ void append(cocclPipelineStage stage, cocclPipelineStage* stages,
 int cocclBuildHierarchicalReduction(
     const cocclPreparedCall* prepared, ncclComm_t intraComm,
     ncclComm_t interComm, void* finalCompressor,
-    cocclPipelineStage* stages) {
+    cocclPipelineStage* stages, const cocclCollectiveConfig* config) {
   void* const intra =
       prepared->compressors.get(cocclCompressionScope::Intra);
   void* const inter =
@@ -24,7 +24,7 @@ int cocclBuildHierarchicalReduction(
 
   if (intra != nullptr) {
     append(cocclPipelineCompress(intra), stages, &count);
-    append(cocclPipelineAllToAll(intraComm), stages, &count);
+    append(cocclPipelineAllToAll(intraComm, config), stages, &count);
     if (inter != nullptr) {
       append(cocclPipelineDecompReduceComp(
                  (size_t)intraComm->nRanks, inter),
@@ -35,14 +35,14 @@ int cocclBuildHierarchicalReduction(
              stages, &count);
     }
   } else {
-    append(cocclPipelineReduceScatter(intraComm), stages, &count);
+    append(cocclPipelineReduceScatter(intraComm, config), stages, &count);
     if (inter != nullptr) {
       append(cocclPipelineCompress(inter), stages, &count);
     }
   }
 
   if (inter != nullptr) {
-    append(cocclPipelineAllToAll(interComm), stages, &count);
+    append(cocclPipelineAllToAll(interComm, config), stages, &count);
     if (finalCompressor != nullptr) {
       append(cocclPipelineDecompReduceComp(
                  (size_t)interComm->nRanks, finalCompressor),
@@ -53,7 +53,7 @@ int cocclBuildHierarchicalReduction(
              stages, &count);
     }
   } else {
-    append(cocclPipelineReduceScatter(interComm), stages, &count);
+    append(cocclPipelineReduceScatter(interComm, config), stages, &count);
     if (finalCompressor != nullptr) {
       append(cocclPipelineCompress(finalCompressor), stages, &count);
     }

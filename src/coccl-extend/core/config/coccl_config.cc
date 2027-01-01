@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <limits>
 #include <set>
@@ -114,6 +115,18 @@ bool readInt(const toml::table& table, const char* key, int* value, int min,
     return fail(error, message.str());
   }
   *value = (int)*parsed;
+  return true;
+}
+
+bool readRatio(const toml::table& table, const char* key, double* value,
+              const std::string& path, std::string* error) {
+  const toml::node* node = table.get(key);
+  if (node == nullptr) return true;
+  auto parsed = node->value<double>();
+  if (!parsed || !std::isfinite(*parsed) || *parsed <= 0.0 || *parsed > 1.0) {
+    return fail(error, path + "." + key + " must be a number in (0.0, 1.0]");
+  }
+  *value = *parsed;
   return true;
 }
 
@@ -238,6 +251,27 @@ bool parseCompressorScope(const toml::table* table,
   if (!validCompressorName(scope->name)) {
     return fail(error, path + ".compressor contains invalid compressor name '" +
                            scope->name + "'");
+  }
+  // M2.2 raw-leg trigger: [normal.all_gather.intra] may select "raw" (or any
+  // scope may select "none") to disable compression for that leg without
+  // naming a plugin. The table stays configured+disabled so the plan/primitive
+  // layer can distinguish an explicit raw leg from an unconfigured fallback.
+  const char* const kAgIntraSuffix = ".all_gather.intra";
+  const size_t suffixLen = strlen(kAgIntraSuffix);
+  const bool agIntraPath =
+      path.size() >= suffixLen &&
+      path.compare(path.size() - suffixLen, suffixLen, kAgIntraSuffix) == 0;
+  const bool rawTrigger =
+      scope->name == "none" || (agIntraPath && scope->name == "raw");
+  if (rawTrigger) {
+    if (table->get("config") != nullptr) {
+      return fail(error, path +
+                             ".config cannot be set for a raw compressor");
+    }
+    scope->enabled = false;
+    scope->name.clear();
+    scope->values.clear();
+    return true;
   }
   const toml::table* config = optionalTable(*table, "config", path, error);
   if (config == nullptr) return error == nullptr || error->empty();
@@ -515,7 +549,9 @@ bool parsePipeline(const toml::table& root, cocclConfig* config,
   const toml::table* pipeline = optionalTable(root, "pipeline", "root", error);
   if (pipeline == nullptr) return error == nullptr || error->empty();
   if (!validateKeys(*pipeline,
-                    {"depth", "batch_enabled", "frame_ring_waves"},
+                    {"depth", "ring_slots", "batch_enabled",
+                     "ag_varlen_transport", "native_algo", "raw_p2p",
+                     "lmax_breaker_ratio"},
                     "pipeline", error)) {
     return false;
   }
@@ -534,12 +570,54 @@ bool parsePipeline(const toml::table& root, cocclConfig* config,
                         "pipeline", error);
     }
   }
-  return depthOk &&
-         readBool(*pipeline, "batch_enabled", &config->pipeline.batchEnabled,
-                  "pipeline", error) &&
-         readInt(*pipeline, "frame_ring_waves",
-                 &config->pipeline.frameRingWaves, 0,
-                 kCocclMaxPipelineDepth, "pipeline", error);
+  if (!depthOk ||
+      !readInt(*pipeline, "ring_slots", &config->pipeline.ringSlots,
+               kCocclMinPipelineRingSlots, kCocclMaxPipelineRingSlots,
+               "pipeline", error) ||
+      !readBool(*pipeline, "batch_enabled", &config->pipeline.batchEnabled,
+                "pipeline", error)) {
+    return false;
+  }
+  std::string transport;
+  if (!readString(*pipeline, "ag_varlen_transport", &transport, false,
+                  "pipeline", error) ||
+      !readBool(*pipeline, "raw_p2p", &config->pipeline.rawP2p, "pipeline",
+                error) ||
+      !readRatio(*pipeline, "lmax_breaker_ratio",
+                 &config->pipeline.lmaxBreakerRatio, "pipeline", error)) {
+    return false;
+  }
+  std::string nativeAlgo;
+  if (!readString(*pipeline, "native_algo", &nativeAlgo, false, "pipeline",
+                  error)) {
+    return false;
+  }
+  if (!nativeAlgo.empty()) {
+    if (nativeAlgo == "auto") {
+      config->pipeline.nativeAlgo = cocclNativeAlgo::Auto;
+    } else if (nativeAlgo == "ring") {
+      config->pipeline.nativeAlgo = cocclNativeAlgo::Ring;
+    } else if (nativeAlgo == "tree") {
+      config->pipeline.nativeAlgo = cocclNativeAlgo::Tree;
+    } else {
+      return fail(error,
+                  "pipeline.native_algo must be 'auto', 'ring', or 'tree'");
+    }
+  }
+  if (!transport.empty()) {
+    if (transport == "framed_p2p") {
+      config->pipeline.allGatherTransport =
+          cocclAllGatherTransport::FramedP2p;
+    } else if (transport == "lmax_pad_ring") {
+      config->pipeline.allGatherTransport =
+          cocclAllGatherTransport::LmaxPadRing;
+    } else {
+      return fail(error,
+                  "pipeline.ag_varlen_transport must be 'framed_p2p' or "
+                  "'lmax_pad_ring'");
+    }
+  }
+  return true;
 }
 
 bool parseBuffer(const toml::table& root, cocclConfig* config,

@@ -24,5 +24,9 @@ ncclResult_t cocclCommCreate(ncclComm_t comm);
 ncclResult_t cocclCommDestroy(ncclComm_t comm);
 ncclResult_t cocclCommGetHierarchicalComms(
     ncclComm_t comm, cocclHierarchicalComms* hierarchy);
+// Read-only cache lookup: returns false without splitting when the comm has
+// not been split yet. Never triggers ncclCommSplit / collective operations.
+bool cocclCommPeekHierarchicalComms(ncclComm_t comm,
+                                    cocclHierarchicalComms* hierarchy);
 
 #endif

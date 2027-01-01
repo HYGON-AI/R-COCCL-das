@@ -26,15 +26,16 @@ R-COCCL-das（本仓）                         coccl-codecs-dcu
 |---|---|
 | 硬件 | 海光 HCU，gfx936 |
 | 软件栈 | DTK 26.04（`hipcc`、HIP 运行时）、CMake ≥ 3.21、C++17、GNU make |
-| RCCL 源码 | 海光 `custom-rccl` 分支 `r-coccl-2.22.3`，提交 `75036cd`（RCCL 2.22.3） |
+| RCCL 源码 | 海光 `rccl-dtk` 分支 `dtk-26.04`，提交 `5c890362fee6dedf3a8febc00cc15bbb3a18199e`（RCCL 2.22.3） |
 | 可选 | MPI（`mpicc`/`mpirun`），用于测试和冒烟运行 |
 
 本仓沿用历史名称 `R-COCCL-das`，发布内容是 RCCL 集成补丁与 COCCL 运行时，
 不是一份完整的 RCCL fork。
 
-补丁需要 [`BASE`](BASE) 记录的海光 `custom-rccl` 基线，并非任意 RCCL 2.22.3
-源码。当前记录的公开镜像没有列出所需分支；请先向维护者获取匹配的源码，
-再将 `RCCL_SRC` 指向该目录。来源核验状态见[第三方声明](THIRD_PARTY_NOTICES.md)。
+补丁需要 [`BASE`](BASE) 记录的公开 `HYGON-AI/rccl-dtk` 基线，并非任意
+RCCL 2.22.3 源码。克隆 `https://github.com/HYGON-AI/rccl-dtk` 的
+`dtk-26.04` 分支（提交 `5c890362fee6dedf3a8febc00cc15bbb3a18199e`），再将 `RCCL_SRC` 指向该目录。
+来源核验状态见[第三方声明](THIRD_PARTY_NOTICES.md)。
 
 ---
 
@@ -73,16 +74,21 @@ build/
 | `make new`（默认） | prepare + 构建 RCCL + 构建压缩器（有 `CODECS_DIR` 时）+ stage |
 | `prepare` / `rccl-build` / `stage` / `codecs` | `new` 的各个独立步骤 |
 | `make tests` | 在 `build/tests/` 构建正确性助手与标准 rccl-tests |
+| `make probe` | 在 `build/bin/` 构建 tuner 使用的 `coccl_probe` |
 | `make check` | 检查 `build/lib` 与 `build/plugins` |
+| `make check-compliance` | 运行本地许可证与 HCU 构建输出检查 |
 | `make smoke` | 用已构建运行时跑 AllGather 正确性冒烟 |
 | `make package` | 把 `build/{lib,plugins,cfg}` 整理到 `dist/coccl` |
 | `make calibrate` | 构建每台机器专用的标定工具 |
 | `make calibrate-run SWEEP=...` | 测量并生成 `configs/calibrated-<host>-<case>.toml` |
 | `make clean` | 删除 `build/`、`dist/` 与构建出的辅助程序 |
 
-变量：`RCCL_SRC`、`CODECS_DIR`、`JOBS`、`BUILD_DIR`、`OUT`、`HIP_ARCH`、
-`MPI_HOME`（`mpicc`/`mpirun` 不在 `PATH` 时）；冒烟相关的 `TOPO`
-（`1n4r`/`2n8r`）、`SIZE`、`ITERS`、`HOSTFILE`、`SMOKE_CFG`。
+变量：`RCCL_SRC`、`CODECS_DIR`、`ARCH`（单一 GPU 目标，默认 `gfx936`；可用
+`ARCH=gfx938` 覆盖；忽略多架构 `AMDGPU_TARGETS`；别名 `HIP_ARCH`）、
+`CODECS_TARGETS`（默认 `all`；设为 `dietgpu` 可跳过约 19 分钟的 `sdp4bit`
+构建）、`JOBS`、`BUILD_DIR`、`OUT`、`MPI_HOME`（`mpicc`/`mpirun` 不在 `PATH`
+时）；冒烟相关的 `TOPO`（`1n4r`/`2n8r`）、`SIZE`、`ITERS`、`HOSTFILE`、
+`SMOKE_CFG`。
 不要使用 `make legacy`：本版本只支持 `make new`（extend 运行时），旧的
 `coccl*` 显式接口不包含在本发布线中。
 
@@ -206,6 +212,15 @@ make calibrate-run SWEEP=tools/calibrate/sweep.toml
 
 ---
 
+## Tuner 与 probe
+
+`tools/tuner/` 是纯 Python 标准库实现的本地增量策略调优器，通过
+`coccl_probe` 探测已构建的运行时；`make new` 之后运行 `make probe` 会在
+`build/bin/coccl_probe` 生成它。本地 DB 布局、环境变量和一次性
+`--tune --export-toml` 流程见 [`tools/tuner/README.md`](tools/tuner/README.md)。
+
+---
+
 ## 打包与部署
 
 ```bash
@@ -226,7 +241,7 @@ make package OUT=/opt/coccl
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| `prepare.sh: integration patch does not apply` | RCCL 源码版本或基线提交不对；恢复干净的 `75036cd` 树 |
+| `prepare.sh: integration patch does not apply` | RCCL 源码版本或基线提交不对；恢复干净的 `dtk-26.04` 树（`5c890362fee6dedf3a8febc00cc15bbb3a18199e`） |
 | `error: build/... missing; run 'make new' first` | 先运行构建目标，再跑 tests/check/package |
 | 冒烟报 `needs plugins: libdietgpu.so` | 设置 `CODECS_DIR` 后重跑 `make new`，或用 `SMOKE_CFG=build/cfg/1n4r-native.toml` |
 | `failed to open compressor .../libNAME.so` | 插件未构建/复制，或 `library_path` 不对（相对 TOML 文件解析） |
@@ -249,12 +264,12 @@ make check
 ## 仓库结构与文档
 
 ```
-patches/        L1 集成补丁（针对 RCCL 2.22.3 / 75036cd）
-src/coccl-extend/  L2 运行时（coccl_dcu@127181b 镜像）
+patches/        L1 集成补丁（针对 rccl-dtk dtk-26.04 / 5c890362）
+src/coccl-extend/  L2 运行时（同步自上游 commit bc60861）
 configs/        参考 TOML 配置
-scripts/        prepare / build / stage / check / smoke / package / calibrate
-tests/          agbit、rsdump 与精简后的标准 rccl-tests 源码
-tools/          标定程序/runner/分析器
+scripts/        prepare / build / stage / check / smoke / package / calibrate / hcu-build-log
+tests/          agbit、rsdump、精简后的标准 rccl-tests 源码与 check-compliance.sh
+tools/          calibrate、probe（coccl_probe）、tuner
 docs/           ARCHITECTURE.md、CONFIGURATION.md、compressor-abi.md
 ```
 
@@ -268,7 +283,7 @@ docs/           ARCHITECTURE.md、CONFIGURATION.md、compressor-abi.md
 COCCL 合规对照使用上游 `https://github.com/hpdps-group/coccl.git` 的
 `coccl_dcu` 分支，提交 `03ba23d499f2da29382823b2678091751b9c1437`
 （BSD-3-Clause）。这是审计对照基线，不代表已确认运行时导入版本
-（[BASE](BASE) 记载的 `127181b`），也不是独立的 RCCL 补丁基线。
+（[BASE](BASE) 记载的 `bc60861`），也不是独立的 RCCL 补丁基线。
 
 Modified by Hygon Information Technology Co., Ltd. 原创贡献见 [`NOTICE`](NOTICE)。
 本仓采用 BSD-3-Clause；第三方组件保留各自许可证。来源与许可文件见

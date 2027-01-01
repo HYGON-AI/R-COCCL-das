@@ -7,8 +7,9 @@
 # Safe to run repeatedly: if the patch is already applied the script skips the
 # patch step and only refreshes src/coccl-extend from this repository.
 #
-# The tree must be Hygon custom-rccl r-coccl-2.22.3 (commit 75036cd) or a clean
-# RCCL 2.22.3. A different base is refused unless COCCL_ALLOW_BASE_MISMATCH=1.
+# The tree must be Hygon rccl-dtk branch dtk-26.04 (commit recorded in BASE)
+# or a clean RCCL 2.22.3. A different base is refused unless
+# COCCL_ALLOW_BASE_MISMATCH=1.
 set -euo pipefail
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -44,13 +45,20 @@ fi
 # ---- base commit check (git trees only) ------------------------------------
 want_commit=$(sed -n 's/^RCCL_COMMIT=//p' "$BASE_FILE")
 if git -C "$RCCL" rev-parse --git-dir >/dev/null 2>&1; then
-  have=$(git -C "$RCCL" rev-parse --short=7 HEAD)
-  if [ "$have" != "$want_commit" ]; then
+  # BASE records a full SHA for public checkouts; accept an abbreviated
+  # prefix too (compare at the recorded length).
+  have=$(git -C "$RCCL" rev-parse HEAD)
+  if [ "${#want_commit}" -eq 40 ]; then
+    have_cmp=$have
+  else
+    have_cmp=$(git -C "$RCCL" rev-parse --short="${#want_commit}" HEAD)
+  fi
+  if [ "$have_cmp" != "$want_commit" ]; then
     if [ "${COCCL_ALLOW_BASE_MISMATCH:-0}" = "1" ]; then
       echo "warning: RCCL HEAD $have differs from recorded base $want_commit; continuing" >&2
     else
       echo "error: RCCL HEAD is $have, recorded base is $want_commit" >&2
-      echo "       use the r-coccl-2.22.3 branch, or set COCCL_ALLOW_BASE_MISMATCH=1" >&2
+      echo "       use the dtk-26.04 branch, or set COCCL_ALLOW_BASE_MISMATCH=1" >&2
       exit 1
     fi
   fi
@@ -74,7 +82,7 @@ elif (cd "$RCCL" && patch -p1 --reverse --dry-run < "$PATCH" >/dev/null 2>&1); t
   echo "==> integration patch already applied to $RCCL"
 else
   echo "error: the integration patch does not apply to this tree" >&2
-  echo "       it is generated against custom-rccl r-coccl-2.22.3 ($want_commit)" >&2
+  echo "       it is generated against rccl-dtk dtk-26.04 ($want_commit)" >&2
   exit 1
 fi
 

@@ -1,5 +1,6 @@
 #include "core/compression/coccl_compressor_runtime.h"
 #include "core/compression/coccl_compressor_internal.h"
+#include "core/compression/coccl_compressor_config.h"
 
 #include "core/tuning/coccl_autotune.h"
 #include "runtime/coccl_runtime.h"
@@ -10,8 +11,10 @@
 #include "debug.h"
 
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <array>
 #include <map>
@@ -252,6 +255,86 @@ ncclResult_t cocclResolveCompressorPolicy(
   resolved->thresholdBytes = policy->thresholdBytes;
   resolved->thresholdAuto = policy->thresholdAuto;
   return ncclSuccess;
+}
+
+ncclResult_t cocclResolveNamedCompressor(
+    ncclComm_t comm, const char* name, void** compressor) {
+  if (compressor == nullptr) return ncclInvalidArgument;
+  *compressor = nullptr;
+  if (name == nullptr || name[0] == '\0' || strcmp(name, "none") == 0) {
+    return ncclSuccess;
+  }
+
+  pthread_mutex_lock(&compressorLock);
+  // Reuse a configured policy for the same plugin when one exists so probe
+  // runs see the same codec settings as the resident runtime.
+  for (const std::unique_ptr<CompressorPolicy>& policy :
+       registry.ownedPolicies) {
+    if (policy->plugin != nullptr && policy->plugin->name != nullptr &&
+        strcmp(policy->plugin->name, name) == 0) {
+      *compressor = policy.get();
+      pthread_mutex_unlock(&compressorLock);
+      return ncclSuccess;
+    }
+  }
+
+  ncclResult_t result = ncclSuccess;
+  const cocclCompressorPlugin* plugin = nullptr;
+  auto loaded = registry.loadedPlugins.find(name);
+  if (loaded == registry.loadedPlugins.end()) {
+    if (!cocclConfigInitialize()) {
+      pthread_mutex_unlock(&compressorLock);
+      return ncclInvalidUsage;
+    }
+    const cocclConfig& config = cocclGetConfig();
+    if (config.plugins.libraryPath.empty()) {
+      pthread_mutex_unlock(&compressorLock);
+      return ncclInvalidArgument;
+    }
+    const std::string path = cocclCompressorPluginPath(config, name);
+    void* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (library == nullptr) {
+      WARN("COCCL failed to open compressor %s: %s", path.c_str(), dlerror());
+      pthread_mutex_unlock(&compressorLock);
+      return ncclSystemError;
+    }
+    auto entry = reinterpret_cast<cocclGetCompressorPluginFn>(
+        dlsym(library, COCCL_COMPRESSOR_ENTRY_SYMBOL));
+    const cocclCompressorPlugin* descriptor =
+        entry == nullptr ? nullptr : entry();
+    char error[192] = {};
+    if (!cocclValidateCompressorPlugin(name, descriptor, error, sizeof(error))) {
+      WARN("COCCL compressor %s rejected: %s", name, error);
+      dlclose(library);
+      pthread_mutex_unlock(&compressorLock);
+      return ncclInvalidArgument;
+    }
+    loaded = registry.loadedPlugins
+                 .emplace(name, LoadedPlugin{library, descriptor})
+                 .first;
+  }
+  plugin = loaded->second.descriptor;
+
+  cocclConfigView emptyView = {nullptr, 0};
+  cocclCompressorConfigContext context = {
+      cocclCompressorConfigDefault,
+      comm != nullptr && comm->nNodes > 0 ? comm->nNodes : 1,
+      comm != nullptr && comm->localRanks > 0 ? comm->localRanks : 1};
+  void* parsedConfig = nullptr;
+  char error[256] = {};
+  result = plugin->parseConfig(&emptyView, &context, &parsedConfig, error,
+                               sizeof(error));
+  if (result == ncclSuccess) {
+    auto created = std::make_unique<CompressorPolicy>();
+    created->plugin = plugin;
+    created->config = parsedConfig;
+    *compressor = created.get();
+    registry.ownedPolicies.push_back(std::move(created));
+  } else {
+    WARN("COCCL compressor %s configuration rejected: %s", name, error);
+  }
+  pthread_mutex_unlock(&compressorLock);
+  return result;
 }
 
 

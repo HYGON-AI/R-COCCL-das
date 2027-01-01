@@ -13,21 +13,22 @@ The paths below refer to the source tree unless marked as bundle paths.
 ## Patch and runtime provenance
 
 - **RCCL integration** (`patches/rccl-2.22.3-coccl-hooks.patch`): a patch for
-  Hygon `custom-rccl`, based on RCCL 2.22.3 (BSD-3-Clause attribution in
-  [NOTICE](NOTICE)). [BASE](BASE) records the source URL, branch
-  `r-coccl-2.22.3`, and abbreviated commit `75036cd`. The public mirror did
-  not advertise that branch during review. The maintainers must verify the
-  full base SHA and the applicable vendor license/notices from an authorized
-  checkout. Do not substitute AMD RCCL's version tag for this pin.
+  the public Hygon `rccl-dtk` repository
+  (`https://github.com/HYGON-AI/rccl-dtk`, branch `dtk-26.04`, commit
+  `5c890362fee6dedf3a8febc00cc15bbb3a18199e`), based on RCCL 2.22.3
+  (BSD-3-Clause attribution in [NOTICE](NOTICE)). [BASE](BASE) records the
+  same repository, branch, and full commit SHA; `scripts/prepare.sh` checks
+  it before applying the patch. Do not substitute AMD RCCL's version tag for
+  this pin.
 - **COCCL runtime** (`src/coccl-extend/`): [NOTICE](NOTICE) preserves the
   historical NVIDIA COCCL attribution and records the reviewed Hygon
   contribution. The audit comparison is `https://github.com/hpdps-group/coccl.git`,
   branch `coccl_dcu`, commit `03ba23d499f2da29382823b2678091751b9c1437`.
   Its original BSD-3-Clause text is preserved as [LICENSE.txt](LICENSE.txt)
-  and is included in runtime bundles. This commit has not been established as
-  the origin of the imported snapshot `127181b` recorded in [BASE](BASE).
-  Confirm the full import revision, applicable licenses, and remaining
-  file-level ownership before approving redistribution.
+  and is included in runtime bundles. [BASE](BASE) records the runtime
+  snapshot `COCCL_SOURCE_COMMIT=bc60861999eef4d07eee9cc22748f256dd17a6c0`
+  (v0.3.0). Confirm the full import revision, applicable licenses, and
+  remaining file-level ownership before approving redistribution.
 
 Hygon DTK and the optional `coccl-codecs-dcu` source are not vendored here.
 `make package` can include already-staged or separately supplied plugin
