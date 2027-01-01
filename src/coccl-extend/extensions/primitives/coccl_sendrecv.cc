@@ -156,9 +156,10 @@ ncclResult_t runDirectBatch(
             ? cocclCompressorFrameRaw
             : cocclCompressorFrameEncoded;
         state.metadata.reserved = 0;
-        if (cocclCopyHostToDeviceSafe(metadata, &state.metadata,
-                                      sizeof(state.metadata),
-                                      info.stream) != ncclSuccess) {
+        if (cocclCopyHostToDeviceSafeSlot(
+                metadata, &state.metadata, sizeof(state.metadata),
+                info.stream, (int)(i % kCocclSafeCopyMaxSlots)) !=
+            ncclSuccess) {
           ret = ncclUnhandledCudaError;
           goto exit;
         }
@@ -182,10 +183,10 @@ ncclResult_t runDirectBatch(
 
   for (size_t i = 0; i < count; ++i) {
     if (!states[i].readMetadata) continue;
-    if (cocclCopyDeviceToHostSafe(
+    if (cocclCopyDeviceToHostSafeSlot(
             &states[i].metadata, deviceMetadata(states[i]),
-            sizeof(states[i].metadata),
-            calls[i].info.stream) != ncclSuccess) {
+            sizeof(states[i].metadata), calls[i].info.stream,
+            (int)(i % kCocclSafeCopyMaxSlots)) != ncclSuccess) {
       ret = ncclUnhandledCudaError;
       goto exit;
     }

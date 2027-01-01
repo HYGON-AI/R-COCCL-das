@@ -11,6 +11,7 @@ struct cocclPreparedCall;
 int cocclBuildHierarchicalReduction(
     const cocclPreparedCall* prepared, ncclComm_t intraComm,
     ncclComm_t interComm, void* finalCompressor,
-    cocclPipelineStage* stages);
+    cocclPipelineStage* stages,
+    const cocclCollectiveConfig* config = nullptr);
 
 #endif

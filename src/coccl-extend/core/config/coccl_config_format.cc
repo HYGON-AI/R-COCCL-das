@@ -1,9 +1,37 @@
 #include "core/config/coccl_config_debug.h"
 
+#include <iomanip>
+#include <limits>
+#include <sstream>
+
 namespace {
 
 const char* runtimeModeName(cocclRuntimeMode mode) {
   return mode == cocclRuntimeMode::Training ? "training" : "normal";
+}
+
+const char* allGatherTransportName(cocclAllGatherTransport transport) {
+  switch (transport) {
+    case cocclAllGatherTransport::FramedP2p: return "framed_p2p";
+    case cocclAllGatherTransport::LmaxPadRing: return "lmax_pad_ring";
+  }
+  return "framed_p2p";
+}
+
+const char* nativeAlgoName(cocclNativeAlgo algo) {
+  switch (algo) {
+    case cocclNativeAlgo::Auto: return "auto";
+    case cocclNativeAlgo::Ring: return "ring";
+    case cocclNativeAlgo::Tree: return "tree";
+  }
+  return "auto";
+}
+
+std::string formatRatio(double ratio) {
+  std::ostringstream stream;
+  stream << std::setprecision(std::numeric_limits<double>::max_digits10)
+         << ratio;
+  return stream.str();
 }
 
 const char* bufferBackendName(cocclBufferBackend backend) {
@@ -154,8 +182,19 @@ std::vector<std::string> cocclFormatEffectiveConfig(
                   (config.pipeline.autoDepth
                        ? quote("auto")
                        : std::to_string(config.pipeline.depth)));
+  lines.push_back("pipeline.ring_slots = " +
+                  std::to_string(config.pipeline.ringSlots));
   lines.push_back("pipeline.batch_enabled = " +
                   std::string(config.pipeline.batchEnabled ? "true" : "false"));
+  lines.push_back("pipeline.ag_varlen_transport = " +
+                  quote(allGatherTransportName(
+                      config.pipeline.allGatherTransport)));
+  lines.push_back("pipeline.native_algo = " +
+                  quote(nativeAlgoName(config.pipeline.nativeAlgo)));
+  lines.push_back("pipeline.raw_p2p = " +
+                  std::string(config.pipeline.rawP2p ? "true" : "false"));
+  lines.push_back("pipeline.lmax_breaker_ratio = " +
+                  formatRatio(config.pipeline.lmaxBreakerRatio));
   lines.push_back("buffer.backend = " +
                   quote(bufferBackendName(config.buffer.backend)));
   lines.push_back("buffer.pool_limit_bytes = " +

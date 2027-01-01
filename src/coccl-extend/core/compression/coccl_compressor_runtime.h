@@ -51,4 +51,11 @@ ncclResult_t cocclExecuteCompressor(
 ncclResult_t cocclCompressorRuntimeInit(ncclComm_t comm);
 ncclResult_t cocclCompressorRuntimeDestroy(ncclComm_t comm);
 
+// M3 probe helper: resolve a compressor plugin name ("dietgpu", "raw", "p2p")
+// to a resident policy handle. NULL / "" / "none" yields nullptr. Reuses an
+// already-configured policy for the same plugin when present; otherwise loads
+// the plugin from the configured library path and parses a default config.
+ncclResult_t cocclResolveNamedCompressor(
+    ncclComm_t comm, const char* name, void** compressor);
+
 #endif

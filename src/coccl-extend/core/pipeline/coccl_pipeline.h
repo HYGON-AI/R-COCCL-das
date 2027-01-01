@@ -6,6 +6,7 @@
 #include "runtime/coccl_operation.h"
 #include "nccl.h"
 #include "core/backend/coccl_backend_collectives.h"
+#include "core/config/coccl_config.h"
 
 // Upper bound on the explicit stage list a primitive may build. The caller
 // sizes its stage array for this many entries so an appended Decompress stage
@@ -134,6 +135,17 @@ struct cocclPipelineSpec {
   // device-readable (the comm cache keeps them pinned and mapped).
   const int* inputChunkPosition = nullptr;
   const int* outputChunkOwner = nullptr;
+  // Framed AllGather variable-length transport. Default preserves the
+  // per-frame p2p exchange; lmax_pad_ring is opt-in (config or env).
+  cocclAllGatherTransport agTransport = cocclAllGatherTransport::FramedP2p;
+  // M2.2 cocclPlan hand-off fields reserved for the M2.3 overlap scheduler.
+  // Zero keeps the legacy single-buffer/serialized behavior.
+  size_t sliceBytes = 0;
+  int ringSlots = 0;
+  // M3 probe per-call slice count. Zero defers to the global pipeline config
+  // (or autoDepth); > 0 overrides it for this call only without mutating
+  // cocclConfig or the production training path.
+  int depth = 0;
 };
 
 ncclResult_t cocclRunPipeline(const cocclPipelineSpec* spec);

@@ -101,23 +101,44 @@ struct cocclPluginCatalog {
   std::string libraryPath;
 };
 
+enum class cocclAllGatherTransport {
+  // Framed per-peer frame exchange (the default, also used by A2A/RS).
+  FramedP2p,
+  // Global-Lmax-padded native AllGather transport for framed AG stages.
+  LmaxPadRing,
+};
+
+enum class cocclNativeAlgo {
+  Auto,
+  Ring,
+  Tree,
+};
+
 struct cocclPipelineConfig {
   int depth = 1;
   // `pipeline.depth = "auto"` lets the pipeline autotuner pick a slice size
   // and depth for multi-node pipelines (M4).
   bool autoDepth = false;
+  // Number of physical ring slots used to bound intermediate workspace and
+  // per-slot control buffers independently of `pipeline.depth` (numSlices).
+  // COCCL_PIPELINE_RING_SLOTS overrides this at runtime.
+  int ringSlots = 2;
   // SendRecv batching: pipeline plan/metadata/payload waves shared by the
   // messages of one ncclGroup. Off by default; the legacy per-call path stays
   // the default until the A/B shows a win.
   bool batchEnabled = false;
-  // P2b frame ring: frames of the last framed stage may live in a temp of
-  // `frameStrideBytes x frameRingWaves x nRanks` instead of the whole slice,
-  // with the exchange and the trailing Decompress fused into per-wave steps.
-  // A wave gathers one frame from every peer, so 1 already halves the temp; 0
-  // keeps the full-slice temp. Only applies when the stage is framed, it has
-  // more than one wave of chunks, and the following Decompress writes straight
-  // into the user output (effectively depth == 1); everything else falls back.
-  int frameRingWaves = 0;
+  // Explicit framed-AG variable-length transport selection. Default keeps the
+  // per-frame p2p exchange; lmax_pad_ring uses one global Lmax-padded native
+  // AllGather per leg. COCCL_AG_VARLEN_TRANSPORT overrides this at runtime.
+  cocclAllGatherTransport allGatherTransport =
+      cocclAllGatherTransport::FramedP2p;
+  // Optional native collective algorithm selection. Auto leaves the native
+  // tuner untouched; Ring/Tree are passed as internal ncclInfo::UserAlgo.
+  cocclNativeAlgo nativeAlgo = cocclNativeAlgo::Auto;
+  // Reserved for explicit raw P2P transport selection.
+  bool rawP2p = false;
+  // Incompressible breaker threshold for lmax_pad_ring (default 0.98).
+  double lmaxBreakerRatio = 0.98;
 };
 
 enum class cocclBufferBackend {
@@ -207,6 +228,8 @@ struct cocclConfig {
 
 constexpr int kCocclMinPipelineDepth = 1;
 constexpr int kCocclMaxPipelineDepth = 16;
+constexpr int kCocclMinPipelineRingSlots = 1;
+constexpr int kCocclMaxPipelineRingSlots = 16;
 
 enum class cocclConfigPolicyId {
   NormalAllGather,

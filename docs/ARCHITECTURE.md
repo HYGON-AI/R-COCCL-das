@@ -24,7 +24,7 @@ the RCCL tree. Only codecs are true binary plugins (`lib*.so`, loaded with
 ## Layers
 
 ```
-L0  custom-rccl r-coccl-2.22.3        AMD RCCL 2.22.3 + Hygon DTK patches
+L0  rccl-dtk dtk-26.04                AMD RCCL 2.22.3 + Hygon DTK patches
 L1  patches/*.patch                   entry hooks + HCU graph fixes
 L2  src/coccl-extend/                 runtime: policies, algorithms, pipeline,
                                       buffers, public compressor SDK (ABI 9)

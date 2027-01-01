@@ -1,11 +1,12 @@
 # R-COCCL-das -- build and test entry point
 #
 # Usage (from the repository root):
-#   export RCCL_SRC=/path/to/custom-rccl        # RCCL 2.22.3 source tree
+#   export RCCL_SRC=/path/to/rccl               # RCCL 2.22.3 source tree
 #   export CODECS_DIR=/path/to/coccl-codecs-dcu # optional; auto-detected if
 #                                               # cloned next to this repo
 #   make new        patch + build RCCL, build codecs, stage into build/
 #   make tests      build agbit/rsdump + the 12 standard rccl-tests binaries
+#   make probe      build the coccl_probe tuner helper into build/bin/
 #   make check      inspect build/lib, build/plugins (ldd, symbols, dlopen)
 #   make check-compliance  run local license and HCU build-output checks
 #   make smoke      run built-in AllGather smoke (default 1n4r)
@@ -17,7 +18,9 @@
 #   make smoke TOPO=1n4r SIZE=67108864 ITERS=5
 #   make smoke TOPO=2n8r HOSTFILE=/path/to/hostfile
 #
-# Other variables: JOBS, BUILD_DIR, OUT, SWEEP, HIP_ARCH.
+# Other variables: ARCH (single GPU target, default gfx936; override e.g.
+# ARCH=gfx938; ignores multi-arch AMDGPU_TARGETS; alias HIP_ARCH),
+# CODECS_TARGETS (default: all; e.g. dietgpu), JOBS, BUILD_DIR, OUT, SWEEP.
 
 SHELL := /usr/bin/env bash
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
@@ -32,8 +35,17 @@ ITERS ?= 5
 HOSTFILE ?=
 SMOKE_CFG ?=
 SWEEP ?=
+ARCH ?= gfx936
 HIP_ARCH ?=
+CODECS_TARGETS ?=
 MPI_HOME ?=
+
+# Unify ARCH and HIP_ARCH (ARCH takes precedence if both set).
+ifneq ($(strip $(ARCH)),)
+  HIP_ARCH := $(ARCH)
+else ifneq ($(strip $(HIP_ARCH)),)
+  ARCH := $(HIP_ARCH)
+endif
 
 # Use a sibling coccl-codecs-dcu checkout if CODECS_DIR was not given.
 ifeq ($(strip $(CODECS_DIR)),)
@@ -44,9 +56,11 @@ endif
 
 RECURSE = $(MAKE) --no-print-directory RCCL_SRC="$(RCCL_SRC)" \
           CODECS_DIR="$(CODECS_DIR)" BUILD_DIR="$(BUILD_DIR)" JOBS="$(JOBS)" \
-          HIP_ARCH="$(HIP_ARCH)"
+          $(if $(strip $(ARCH)),ARCH="$(ARCH)") \
+          $(if $(strip $(HIP_ARCH)),HIP_ARCH="$(HIP_ARCH)") \
+          $(if $(strip $(CODECS_TARGETS)),CODECS_TARGETS="$(CODECS_TARGETS)")
 
-.PHONY: all new prepare rccl-build stage codecs tests check smoke package \
+.PHONY: all new prepare rccl-build stage codecs tests probe check smoke package \
         calibrate calibrate-run calibrate-clean tests-clean clean help check-compliance
 
 all: new
@@ -66,7 +80,7 @@ prepare:
 rccl-build:
 	@test -n "$(strip $(RCCL_SRC))" || \
 	  { echo "error: set RCCL_SRC=/path/to/rccl-2.22.3 source tree" >&2; exit 2; }
-	@./scripts/build.sh "$(RCCL_SRC)" "$(JOBS)"
+	@ARCH="$(ARCH)" HIP_ARCH="$(HIP_ARCH)" ./scripts/build.sh "$(RCCL_SRC)" "$(JOBS)"
 
 stage:
 	@test -n "$(strip $(RCCL_SRC))" || \
@@ -77,7 +91,7 @@ codecs:
 	@if [ -z "$(strip $(CODECS_DIR))" ]; then \
 	  echo "==> no codecs directory found (set CODECS_DIR); skipping codec plugins"; \
 	else \
-	  ./scripts/build-codecs.sh "$(CODECS_DIR)" "$(BUILD_DIR)" "$(JOBS)"; \
+	  HIP_ARCH="$(HIP_ARCH)" ARCH="$(ARCH)" CODECS_TARGETS="$(CODECS_TARGETS)" ./scripts/build-codecs.sh "$(CODECS_DIR)" "$(BUILD_DIR)" "$(JOBS)"; \
 	fi
 
 tests:
@@ -89,6 +103,12 @@ tests:
 	  BUILD="$(BUILD_DIR)/tests" MPI_HOME="$(MPI_HOME)" \
 	  COCCL_HCU_LOG="$(ROOT)/scripts/hcu-build-log.sh" \
 	  $(if $(strip $(HIP_ARCH)),HIP_ARCH="$(HIP_ARCH)")
+
+probe:
+	@test -f "$(BUILD_DIR)/lib/librccl.so.1" || \
+	  { echo "error: $(BUILD_DIR)/lib/librccl.so.1 missing; run 'make new' first" >&2; exit 1; }
+	@$(MAKE) -C "$(ROOT)/tools/probe" RCCL_BUILD="$(BUILD_DIR)" \
+	  OUT="$(BUILD_DIR)/bin/coccl_probe" HIP_ARCH="$(HIP_ARCH)"
 
 check:
 	@./scripts/check.sh "$(BUILD_DIR)"

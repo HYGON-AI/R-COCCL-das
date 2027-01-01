@@ -13,10 +13,33 @@
 // ones). These helpers bounce the transfer through a plain cudaMalloc scratch
 // with a kernel copy, which always sees the live mapping. Both are async on
 // `stream`; the host side is valid once the stream is synchronized.
+constexpr int kCocclSafeCopyMaxSlots = 16;
+
+// Per-slot safe-copy entry points used by the rolling dual-stream pipeline.
+// Bounce device scratch and pinned host bounce memory are isolated by
+// (device, stream, slot), so metadata copies from different slots can overlap
+// without clobbering each other. The non-slot entry points delegate to slot 0
+// for legacy direct SendRecv/batch callers.
 ncclResult_t cocclCopyHostToDeviceSafe(void* device, const void* host,
                                        size_t bytes, cudaStream_t stream);
 ncclResult_t cocclCopyDeviceToHostSafe(void* host, const void* device,
                                        size_t bytes, cudaStream_t stream);
+ncclResult_t cocclCopyHostToDeviceSafeSlot(void* device, const void* host,
+                                           size_t bytes, cudaStream_t stream,
+                                           int slot);
+ncclResult_t cocclCopyDeviceToHostSafeSlot(void* host, const void* device,
+                                           size_t bytes, cudaStream_t stream,
+                                           int slot);
+
+// Expands frameCount tightly packed frames (each copyBytes bytes at
+// source + frame * sourcePitchBytes) into destination slots of
+// destinationPitchBytes. One GPU kernel launch for the whole batch.
+ncclResult_t cocclLaunchExpandFrames(const void* source,
+                                     size_t sourcePitchBytes,
+                                     void* destination,
+                                     size_t destinationPitchBytes,
+                                     size_t copyBytes, size_t frameCount,
+                                     cudaStream_t stream);
 
 // Packs one slice from rank-major pitched chunks into one contiguous edge.
 // chunkPosition, when non-null, is a device-readable table giving the

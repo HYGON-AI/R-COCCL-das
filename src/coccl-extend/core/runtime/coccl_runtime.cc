@@ -249,6 +249,15 @@ ncclResult_t routeNativeGroupedCall(
 
 }  // namespace
 
+cocclCallerGuardScope::cocclCallerGuardScope()
+    : previous_(callerGuardActive) {
+  callerGuardActive = true;
+}
+
+cocclCallerGuardScope::~cocclCallerGuardScope() {
+  callerGuardActive = previous_;
+}
+
 const char* cocclFallbackReasonName(cocclFallbackReason reason) {
   switch (reason) {
     case cocclFallbackThreshold: return "threshold";
@@ -258,6 +267,22 @@ const char* cocclFallbackReasonName(cocclFallbackReason reason) {
     case cocclFallbackUnavailableAlgorithm: return "unavailable-algorithm";
     case cocclFallbackPluginSize: return "plugin-rejected";
     case cocclFallbackAlgorithmSelection: return "algorithm-selection";
+    case cocclFallbackPlanInvalid: return "plan-invalid";
+    case cocclFallbackPlanIllegalTransition:
+      return "plan-illegal-transition";
+    case cocclFallbackPlanUnsupportedOperation:
+      return "plan-unsupported-operation";
+    case cocclFallbackPlanUnsupportedLayout:
+      return "plan-unsupported-layout";
+    case cocclFallbackPlanUnsupportedShape:
+      return "plan-unsupported-shape";
+    case cocclFallbackPlanInvalidLeg: return "plan-invalid-leg";
+    case cocclFallbackPlanMissingCompressor:
+      return "plan-missing-compressor";
+    case cocclFallbackPlanInvalidReduce:
+      return "plan-invalid-reduce";
+    case cocclFallbackPlanStageOverflow:
+      return "plan-stage-overflow";
     case cocclFallbackCount: break;
   }
   return "unknown";
@@ -461,25 +486,27 @@ ncclResult_t cocclEnqueuePreparedCall(const cocclPreparedCall* prepared) {
 ncclResult_t cocclReplayNativeCall(const cocclInfo& info) {
   const bool previous = callerGuardActive;
   callerGuardActive = true;
+  const cocclCollectiveConfig config = cocclResolveCollectiveConfig();
 
   ncclResult_t result = ncclInvalidArgument;
   switch (info.operation) {
     case cocclOperation::AllGather:
       result = cocclBackendAllGather(info.sendbuff, info.recvbuff, info.count,
-                             info.datatype, info.comm, info.stream);
+                             info.datatype, info.comm, info.stream, &config);
       break;
     case cocclOperation::ReduceScatter:
       result = cocclBackendReduceScatter(info.sendbuff, info.recvbuff, info.count,
                                  info.datatype, info.op, info.comm,
-                                 info.stream);
+                                 info.stream, &config);
       break;
     case cocclOperation::AllReduce:
       result = cocclBackendAllReduce(info.sendbuff, info.recvbuff, info.count,
-                             info.datatype, info.op, info.comm, info.stream);
+                             info.datatype, info.op, info.comm, info.stream,
+                             &config);
       break;
     case cocclOperation::AllToAll:
       result = cocclBackendAllToAll(info.sendbuff, info.recvbuff, info.count,
-                            info.datatype, info.comm, info.stream);
+                            info.datatype, info.comm, info.stream, &config);
       break;
     case cocclOperation::SendRecv:
       result = info.func == ncclFuncSend

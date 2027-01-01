@@ -1,5 +1,4 @@
 #include "core/pipeline/coccl_pipeline_execution.h"
-
 #include "core/pipeline/coccl_pipeline_layout.h"
 
 #include "core/config/coccl_config.h"
@@ -63,9 +62,10 @@ ncclResult_t exchangeBatchPlans(
       } else {
         (*plans)[i] = {0, (uint32_t)std::max(1, config.depth), 0};
       }
-      if (cocclCopyHostToDeviceSafe(
+      if (cocclCopyHostToDeviceSafeSlot(
               buffers[i].ptr, plans->data() + i, sizeof((*plans)[i]),
-              specs[i].stream) != ncclSuccess) {
+              specs[i].stream,
+              (int)(i % kCocclSafeCopyMaxSlots)) != ncclSuccess) {
         result = ncclUnhandledCudaError;
         goto cleanup;
       }
@@ -98,9 +98,10 @@ ncclResult_t exchangeBatchPlans(
     const cocclPipelineStage& stage =
         specs[i].stages[sendRecvStage(specs + i)];
     if (stage.direction == cocclPipelineRecv) {
-      if (cocclCopyDeviceToHostSafe(
+      if (cocclCopyDeviceToHostSafeSlot(
               plans->data() + i, buffers[i].ptr, sizeof((*plans)[i]),
-              specs[i].stream) != ncclSuccess) {
+              specs[i].stream,
+              (int)(i % kCocclSafeCopyMaxSlots)) != ncclSuccess) {
         result = ncclUnhandledCudaError;
         goto cleanup;
       }
@@ -173,7 +174,7 @@ ncclResult_t runPipelineBatchWave(
         exchangeStage.direction == cocclPipelineRecv
             ? sizeof(*metadata) : 0,
         sizeof(*metadata), exchangeStage.comm,
-        resources->streams[phase]});
+        resources->commStream});
   }
 
   NCCLCHECK(cocclCommitFrameExchange(
@@ -183,15 +184,15 @@ ncclResult_t runPipelineBatchWave(
     cocclPipelineBatchFrame& frame = frames[i];
     cocclPipelineResources* resources =
         frame.state->execution.resources;
-    NCCLCHECK(cocclCopyDeviceToHostSafe(
+    NCCLCHECK(cocclCopyDeviceToHostSafeSlot(
         hostMetadata.data() + i, frame.deviceMetadata,
-        sizeof(cocclCompressorFrameMetadata),
-        resources->streams[frame.phase]));
+        sizeof(cocclCompressorFrameMetadata), resources->commStream,
+        (int)(i % kCocclSafeCopyMaxSlots)));
   }
   std::vector<cudaStream_t> synchronizedStreams;
   for (const cocclPipelineBatchFrame& frame : frames) {
     const cudaStream_t stream =
-        frame.state->execution.resources->streams[frame.phase];
+        frame.state->execution.resources->commStream;
     bool seen = false;
     for (cudaStream_t existing : synchronizedStreams) {
       if (existing == stream) seen = true;
@@ -223,7 +224,7 @@ ncclResult_t runPipelineBatchWave(
         stage.direction == cocclPipelineRecv
             ? (size_t)hostMetadata[i].payloadBytes : 0,
         frame.slotBytes, stage.comm,
-        state.execution.resources->streams[frame.phase]};
+        state.execution.resources->commStream};
   }
   NCCLCHECK(cocclCommitFrameExchange(
       payloadExchanges.data(), payloadExchanges.size()));
@@ -256,7 +257,7 @@ ncclResult_t runPipelineBatchWave(
           context, state.execution.workspace, stage, slice);
       NCCLCHECK(cocclExecutePipelineStage(
           &stageContext, context.spec->stages + stage,
-          &state.slices[slice].edge, &output, resources->streams[phase]));
+          &state.slices[slice].edge, &output, resources->commStream));
       NCCLCHECK(recordPhase(resources, phase, slice));
     }
   }
@@ -271,7 +272,7 @@ ncclResult_t runPipelineBatch(
     CUDACHECK(cudaEventRecord(resources->inputReady,
                                context.spec->stream));
     CUDACHECK(cudaStreamWaitEvent(
-        resources->streams[cocclPipelinePhaseFirstStage],
+        resources->commStream,
         resources->inputReady, 0));
     for (int slice = 0; slice < context.depth; ++slice) {
       state.slices[slice].edge = inputEdge(context, slice);
@@ -302,7 +303,7 @@ ncclResult_t runPipelineBatch(
             context, state.execution.workspace, stage, slice);
         NCCLCHECK(cocclExecutePipelineStage(
             &stageContext, context.spec->stages + stage,
-            &state.slices[slice].edge, &output, resources->streams[phase]));
+            &state.slices[slice].edge, &output, resources->commStream));
         NCCLCHECK(recordPhase(resources, phase, slice));
       }
     }
